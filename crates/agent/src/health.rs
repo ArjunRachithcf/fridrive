@@ -997,6 +997,23 @@ mod tests {
         assert!(!health.passed_over(device, Some(now_ms() - 2 * day)));
     }
 
+    /// A Device that joined counts on no last-resort Copy until a sync ended
+    /// level, so that one did outlasts a stop right after; when the last one was
+    /// need not.
+    #[test]
+    fn the_first_sync_with_a_device_is_written_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("health.json");
+        let health = Health::open(path.clone());
+        let device = DeviceId([9; 32]);
+        // Written now, so not again soon for a time alone.
+        assert!(health.sync_failed(device, "not reached"));
+        assert!(Health::open(path.clone()).never_synced());
+        // It reached this one, which still cannot reach it.
+        health.synced(device, false);
+        assert!(!Health::open(path).never_synced());
+    }
+
     /// Shown for the run only, but known at the next too, until its changes are
     /// taken in.
     #[test]

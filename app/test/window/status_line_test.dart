@@ -119,6 +119,7 @@ void main() {
       expect(short(both), (Tone.trouble, '6 files out of reach'));
 
       final alone = said({
+        'devices': 2,
         'alerts': [alert],
       }).single;
       expect((alone.tone, alone.at), (Tone.trouble, Section.places));
@@ -127,7 +128,7 @@ void main() {
         said(out()).single.details.first,
         'A place whose device was removed still holds a copy of 2 files. '
             'Under Places you see how to add it again.',
-        '$mayStillHold $saveAgain',
+        '${mayStillHold(live({'devices': 2}).status)!} $saveAgain',
       ]);
       final gone = said({
         'alerts': [
@@ -145,14 +146,29 @@ void main() {
     });
 
     test('and in no place is only to be saved again', () {
-      final status = out(gone: 6, newestGone: 6, held: const []);
+      final status = {
+        ...out(gone: 6, newestGone: 6, held: const []),
+        'devices': 2,
+      };
       final notice = said(status).single;
       expect(notice.at, Section.files);
       expect(
         notice.details.last,
         'No place is known to hold a copy that can still be read. '
-        '$mayStillHold $saveAgain',
+        '${mayStillHold(live(status).status)!} $saveAgain',
       );
+      // No other Device may hold one where there is none.
+      final alone = {...status, 'devices': 1};
+      expect(
+        said(alone).single.details.last,
+        'No place is known to hold a copy that can still be read. $saveAgain',
+      );
+      final alert = _alert('no_copy', data: {'files': 6, 'left_behind': 0});
+      final only = said({
+        'devices': 1,
+        'alerts': [alert],
+      }).single;
+      expect(only.details.last, saveAgain);
     });
 
     test('of older versions is not of the file', () {

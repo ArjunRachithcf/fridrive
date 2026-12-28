@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fridrive_catalog::{
-    Catalog, Db, DeviceId, DeviceKey, Fact, FileId, Jobs, KeptInVaults, LibraryId, Origin,
+    Catalog, Clock, Db, DeviceId, DeviceKey, Fact, FileId, Jobs, KeptInVaults, LibraryId, Origin,
     Placements, StoreId, StoreKind, Stores, SystemClock, VersionId, Waiting,
 };
 use fridrive_protocol::{
@@ -124,13 +124,18 @@ fn disk_in<'a>(status: &'a Status, path: &Path) -> Option<&'a StoreStatus> {
 
 /// The Catalog in `home`, whose Agent is stopped.
 fn catalog(home: &Path) -> Catalog {
+    catalog_by(home, Arc::new(SystemClock))
+}
+
+/// `catalog`, dated by `clock`.
+fn catalog_by(home: &Path, clock: Arc<dyn Clock>) -> Catalog {
     let key = |name: &str| std::fs::read(home.join("keys").join(name)).unwrap();
     let library = blake3::derive_key("fridrive 2026 library id", &key("library.key"));
     Catalog::open(
         Db::File(home.join("library.sqlite")),
         LibraryId(library[..16].try_into().unwrap()),
         DeviceKey::from_bytes(&key("device.key").try_into().unwrap()),
-        Arc::new(SystemClock),
+        clock,
     )
     .unwrap()
 }
@@ -691,9 +696,8 @@ async fn files_a_removed_device_alone_held_are_an_alert_after_a_while() {
         alert.why,
         "a Store whose Device was removed still holds a Copy of the newest Version of 1 of them, \
          which counts again once a Device adds that Store; no Store is known to hold a Copy of \
-         the newest Version of 1 of them that can still be read. A Device that has not synced \
-         since may still hold one, which counts again once it syncs. A file you still have is \
-         kept again once it is saved again at the same path in a watched folder"
+         the newest Version of 1 of them that can still be read. A file you still have is kept \
+         again once it is saved again at the same path in a watched folder"
     );
 
     let mut events = a.client().await;
@@ -997,8 +1001,9 @@ async fn kept_by_k(real: &Path) -> KeptByK {
     let file = watched.join("tax.pdf");
     std::fs::write(&file, BYTES).unwrap();
     b.client().await.add(&watched).await.unwrap();
-    counts(&k, &file, 2).await;
-    counts(&r, &file, 2).await;
+    for agent in [&k, &b, &r] {
+        counts(agent, &file, 2).await;
+    }
     // Until a sync ended level, R, just joined, counts on no last-resort Copy;
     // and that one did is to outlast its Agent.
     wait_until("R is level with K", async || {
@@ -1185,7 +1190,12 @@ async fn the_alert_of_no_copy_ends_once_the_device_that_holds_one_still_wakes() 
         no_copy(&r.status().await).is_some()
     })
     .await;
-    assert_eq!(no_copy(&r.status().await).unwrap().data, no_copy_of(1, 0));
+    let now = r.status().await;
+    let alert = no_copy(&now).unwrap();
+    assert_eq!(alert.data, no_copy_of(1, 0));
+    // Said only where there is another Device.
+    let may = "A Device that has not synced since may still hold one";
+    assert!(alert.why.contains(may), "{}", alert.why);
     assert_eq!(let_go(&kept.k_home), 1);
 
     let _k = start(&kept.k_home).await;
@@ -1355,6 +1365,53 @@ async fn a_last_resort_copy_of_a_device_whose_changes_are_held_back_is_not_count
     let r = start(&kept.r_home).await;
     let cost = r.client().await.cost(&of).await.unwrap();
     assert_eq!((cost.copies, cost.versions_unreached), (2, 1));
+}
+
+/// A clock as far ahead as K's.
+struct Ahead;
+
+impl Clock for Ahead {
+    fn now_ms(&self) -> u64 {
+        SystemClock.now_ms() + 40 * DAY_MS
+    }
+}
+
+/// Changes held back that come another way, as in a Catalog Copy read, are known
+/// all the same: K, which kept its Copy, counts as heard once a sync with it
+/// shows that none is lacking (#406).
+#[tokio::test]
+async fn a_device_whose_changes_came_another_way_after_all_is_counted_on_again() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let kept = kept_by_k(&real).await;
+    let clock = real.join("clock");
+    std::fs::write(&clock, (40 * DAY_MS).to_string()).unwrap();
+    let ahead = [("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap())];
+    let k = start_with(&kept.k_home, &ahead).await;
+    let r = start(&kept.r_home).await;
+    let mut on_k = k.client().await;
+    let devices = on_k.devices().await.unwrap().devices;
+    let this = devices.iter().find(|d| d.this).unwrap();
+    on_k.rename_device(&this.device, "Upstairs").await.unwrap();
+    let of = CostOf::Device(kept.b_key.clone());
+    let mut client = r.client().await;
+    wait_until("K's Copy is not counted on", async || {
+        client.cost(&of).await.unwrap().versions_unreached == 1
+    })
+    .await;
+
+    drop((client, r));
+    let changes = catalog(&kept.k_home);
+    let there = catalog_by(&kept.r_home, Arc::new(Ahead));
+    let changes = changes.ops_after(&there.frontier().unwrap()).unwrap();
+    assert!(there.merge(changes).await.unwrap().held_back.is_empty());
+    drop(there);
+    let r = start(&kept.r_home).await;
+    let mut client = r.client().await;
+    wait_until("K's Copy is counted on again", async || {
+        client.cost(&of).await.unwrap().versions_unreached == 0
+    })
+    .await;
 }
 
 /// Waits until R says the Vaults of K, B and R and the disk, as `named`, hold

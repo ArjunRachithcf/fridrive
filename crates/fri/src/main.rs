@@ -2590,7 +2590,7 @@ fn render(status: &Status) -> String {
         ));
     }
     if let Some(unreached) = &status.unreached {
-        render_unreached(&mut out, unreached);
+        render_unreached(&mut out, unreached, status.devices == 1);
     }
     match status.questions {
         0 => {}
@@ -2635,8 +2635,9 @@ fn render(status: &Status) -> String {
 }
 
 /// The Versions no Device reaches a Copy of, which is not to wait for it, with
-/// what brings them back, if anything does.
-fn render_unreached(out: &mut String, unreached: &Unreached) {
+/// what brings them back, if anything does. `alone`, this is the Library's only
+/// Device, so no other may hold one still.
+fn render_unreached(out: &mut String, unreached: &Unreached, alone: bool) {
     let versions = |n: u64| match n {
         1 => "1 Version".to_owned(),
         n => format!("{n} Versions"),
@@ -2678,10 +2679,14 @@ fn render_unreached(out: &mut String, unreached: &Unreached) {
     }
     if unreached.gone > 0 {
         out.push_str(&format!(
-            "  {}: no Store is known to hold a Copy that can still be read; a Device that has \
-             not synced since may, and it counts again once that syncs",
+            "  {}: no Store is known to hold a Copy that can still be read",
             versions(unreached.gone)
         ));
+        if !alone {
+            out.push_str(
+                "; a Device that has not synced since may, and it counts again once that syncs",
+            );
+        }
         if unreached.newest_gone > 0 {
             out.push_str(&format!(
                 "; {} of them the newest of a File: if you still have such a file, save it \
