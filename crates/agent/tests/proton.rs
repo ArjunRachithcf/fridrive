@@ -4583,12 +4583,12 @@ fn held(dirs: &Dirs) -> usize {
 #[tokio::test]
 async fn held_versions_give_way_to_one_that_passes_through() {
     let dirs = dirs();
-    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "20000000")];
-    let s = holds_for_s(&dirs, &disk, &[2 * MB, 2 * MB], async |b| {
+    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "10000000")];
+    let s = holds_for_s(&dirs, &disk, &[MB, MB], async |b| {
         b.add_proton_store(FOLDER).await.unwrap();
     })
     .await;
-    std::fs::write(dirs.watched.join("new.bin"), noise(7 * MB + MB / 4, 10)).unwrap();
+    std::fs::write(dirs.watched.join("new.bin"), noise(3 * MB + 5 * MB / 8, 10)).unwrap();
     every_version_has(&dirs.home, 3, 2).await;
     assert!(held(&dirs) < 2);
     assert_eq!(s.in_b(&dirs), 0);
@@ -4600,8 +4600,8 @@ async fn held_versions_give_way_to_one_that_passes_through() {
 #[tokio::test]
 async fn held_versions_stay_where_a_backlog_fits_one_after_the_other() {
     let dirs = dirs();
-    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "20000000")];
-    let s = holds_for_s(&dirs, &disk, &[3 * MB], async |b| {
+    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "10000000")];
+    let s = holds_for_s(&dirs, &disk, &[3 * MB / 2], async |b| {
         b.add_proton_store(FOLDER).await.unwrap();
     })
     .await;
@@ -4612,7 +4612,7 @@ async fn held_versions_stay_where_a_backlog_fits_one_after_the_other() {
     drop(b);
     dirs.hold();
     for n in 0..2 {
-        let new = noise(5 * MB + MB / 5, 20 + n);
+        let new = noise(5 * MB / 2 + MB / 10, 20 + n);
         std::fs::write(dirs.watched.join(format!("new{n}.bin")), new).unwrap();
     }
     until("A holds them", || copies(&a_home).len() == 3).await;
@@ -4634,10 +4634,10 @@ async fn held_versions_stay_where_a_backlog_fits_one_after_the_other() {
 async fn held_versions_give_way_once_what_is_on_its_way_took_too_long() {
     let dirs = dirs();
     let env = [
-        ("FRIDRIVE_TEST_DISK_BYTES", "20000000"),
+        ("FRIDRIVE_TEST_DISK_BYTES", "10000000"),
         ("FRIDRIVE_ROOM_WAIT_MS", "3000"),
     ];
-    let s = holds_for_s(&dirs, &env, &[3 * MB], async |b| {
+    let s = holds_for_s(&dirs, &env, &[3 * MB / 2], async |b| {
         assert!(b.add_store(&dirs.disk, true).await.unwrap().is_some());
         b.add_proton_store(FOLDER).await.unwrap();
         let rule = Rule {
@@ -4655,7 +4655,7 @@ async fn held_versions_give_way_once_what_is_on_its_way_took_too_long() {
         held.iter().filter(|held| held.contains(&disk)).count()
     };
     for n in 0..2 {
-        let new = noise(5 * MB + MB / 5, 20 + n);
+        let new = noise(5 * MB / 2 + MB / 10, 20 + n);
         std::fs::write(dirs.watched.join(format!("new{n}.bin")), new).unwrap();
         until("it is on the disk", || on_disk() == 2 + n as usize).await;
         // Gone from the Vault again, on its way to Proton Drive all the while.
