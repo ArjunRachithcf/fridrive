@@ -1546,7 +1546,7 @@ fn files_with_no_copy_left_are_an_alert_with_what_lists_them() {
     let home = tempfile::tempdir().unwrap();
     let alert = json!({
         "id": "no_copy", "kind": "no_copy", "since_ms": 1_766_000_000_000_u64,
-        "what": "3 Files have no Copy left that a Device reaches", "why": "WHY",
+        "what": "3 Files have no Copy left that a Device is known to reach", "why": "WHY",
         "data": {"files": 3, "left_behind": 2},
     });
     let unreached = json!({
@@ -1558,7 +1558,7 @@ fn files_with_no_copy_left_are_an_alert_with_what_lists_them() {
     let shown = text(fri(home.path(), &["status"]).stdout);
     let mut lines = shown.lines().skip_while(|l| !l.starts_with("Alert: "));
     let alert = lines.next().unwrap();
-    let said = "Alert:    3 Files have no Copy left that a Device reaches since 2025-12-";
+    let said = "Alert:    3 Files have no Copy left that a Device is known to reach since 2025-12-";
     assert!(alert.starts_with(said), "{alert}");
     assert!(alert.ends_with(": WHY; see `No Copy` below"), "{alert}");
     assert!(lines.next().unwrap().starts_with("No Copy:  "), "{shown}");
@@ -1580,7 +1580,7 @@ fn files_with_no_copy_left_are_an_alert_with_what_lists_them() {
     let shown = text(fri(home.path(), &["versions", "/w/tax.pdf"]).stdout);
     let lines: Vec<&str> = shown.lines().skip(1).collect();
     assert!(lines[0].ends_with("1 bytes  (no Device reaches a Copy)"));
-    assert!(lines[1].ends_with("1 bytes  (newest)  (no Copy left)"));
+    assert!(lines[1].ends_with("1 bytes  (newest)  (no Copy known)"));
 }
 
 /// Versions no Device reaches a Copy of are never said to wait, nor the Rule to
@@ -1601,13 +1601,14 @@ fn versions_out_of_reach_are_said_with_what_brings_them_back() {
         "versions": 8, "files": 7, "waiting": 0, "newest": 6,
         "stores": [{"store": "a1", "versions": 5}], "gone": 3, "newest_gone": 1,
     }));
-    let said = "No Copy:  no Device reaches a Copy of 8 Versions of 7 Files (the newest of 6 Files \
-                among them, the others older);\n  FriDrive cannot make their Copies again by itself; \
+    let said = "No Copy:  no Device is known to reach a Copy of 8 Versions of 7 Files (the newest \
+                of 6 Files among them, the others older);\n  none is made again until one does; \
                 `fri files --unreached` lists them\n  \
                 5 Versions: a Store below, whose Device was removed, holds them; once a Device \
                 takes it over, they count again\n  \
-                3 Versions: no Store holds a Copy that can still be read; 1 of them the newest \
-                of a File: if you still have such a file, save it again at the same path in a watched folder\n";
+                3 Versions: no Store is known to hold a Copy that can still be read; a Device \
+                that has not synced since may, and it counts again once that syncs; 1 of them \
+                the newest of a File: if you still have such a file, save it again at the same path in a watched folder\n";
     assert!(both.contains(said), "{both}");
     assert!(both.ends_with(" (met, but for the Versions above that have no Copy in reach)\n"));
 
@@ -1624,7 +1625,8 @@ fn versions_out_of_reach_are_said_with_what_brings_them_back() {
     let said = "1 Version of 1 File (older ones, not the newest of any File);";
     assert!(older.contains(said), "{older}");
     assert!(
-        older.contains("  1 Version: no Store holds a Copy that can still be read\n"),
+        older.contains("  1 Version: no Store is known to hold a Copy")
+            && older.contains(" may, and it counts again once that syncs\n"),
         "{older}"
     );
 }

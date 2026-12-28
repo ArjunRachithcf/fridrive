@@ -828,7 +828,7 @@ pub struct Cost {
     /// and those in a Store of `Takeover::devices` that the takeover does not
     /// bring here, after its code is typed back too, until that Device approves
     /// this one or is removed; and one a Vault keeps as a last resort while its
-    /// Device was not heard of for 15 days, or, while the Device asked still
+    /// Device was not heard of for 15 days or changes of it are held back, or, while the Device asked still
     /// catches up after it joined or was recovered, one any other Vault does.
     pub versions_lost: u64,
     pub files_lost: u64,
@@ -1816,7 +1816,9 @@ pub enum AlertKind {
     /// (`Unreached::newest`). One Alert however many they are, raised once
     /// there have been such Files for ten minutes on end while this Agent ran,
     /// not each of them for that long: `Alert::since_ms` is when it saw the
-    /// first. `ListFiles::unreached` lists them.
+    /// first. `ListFiles::unreached` lists them. A Device that has not synced
+    /// since may hold a Copy it let go of whole still, and records it again
+    /// once it does (ADR 0022): the Alert ends then.
     NoCopy,
     /// A kind this client does not know, from a newer Agent.
     #[default]
@@ -1956,7 +1958,7 @@ pub struct VersionEntry {
     pub stores: Option<Vec<String>>,
     /// Set when it is out of reach (`Status::unreached`): the Stores of Devices
     /// removed that hold it, by id, each of which counts again once a Device
-    /// adds it; none when nothing holds it any more.
+    /// adds it; none when no Store is known to hold it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreached: Option<Vec<String>>,
 }
@@ -2461,8 +2463,10 @@ pub struct Unreached {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<HeldThere>,
     /// How many Versions no such Store holds either, or none can read there,
-    /// as the Device was removed before the Copy counted: nothing brings them back,
-    /// but a file with their very contents saved at their File's path again.
+    /// as the Device was removed before the Copy counted. What brings them back
+    /// is a file with their very contents saved at their File's path again, or a
+    /// Device that has not synced since and holds one still
+    /// (`AlertKind::NoCopy`).
     pub gone: u64,
     /// How many of `newest` are among `gone`.
     pub newest_gone: u64,

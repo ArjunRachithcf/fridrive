@@ -685,14 +685,15 @@ async fn files_a_removed_device_alone_held_are_an_alert_after_a_while() {
     assert_eq!(alert.data, no_copy_of(2, 1));
     assert_eq!(
         alert.what,
-        "2 Files have no Copy left that a Device reaches"
+        "2 Files have no Copy left that a Device is known to reach"
     );
     assert_eq!(
         alert.why,
         "a Store whose Device was removed still holds a Copy of the newest Version of 1 of them, \
-         which counts again once a Device adds that Store; no Store holds a Copy of the newest \
-         Version of 1 of them that can still be read, so FriDrive cannot give it back. A file \
-         you still have is kept again once it is saved again at the same path in a watched folder"
+         which counts again once a Device adds that Store; no Store is known to hold a Copy of \
+         the newest Version of 1 of them that can still be read. A Device that has not synced \
+         since may still hold one, which counts again once it syncs. A file you still have is \
+         kept again once it is saved again at the same path in a watched folder"
     );
 
     let mut events = a.client().await;
@@ -1160,6 +1161,42 @@ async fn the_agent_holds_again_a_copy_it_let_go_when_no_other_device_can_keep_on
     assert_eq!(std::fs::read(&got).unwrap(), BYTES);
     let last_resort = catalog(&kept.k_home).read(KeptInVaults).unwrap();
     assert_eq!(last_resort.len(), 1);
+}
+
+/// K, asleep, holds what it let go of whole still when R removes B, whose Copy
+/// was the last that counts: R's Alert that no Store is known to hold one ends
+/// by itself once K wakes (#287, #406).
+#[tokio::test]
+async fn the_alert_of_no_copy_ends_once_the_device_that_holds_one_still_wakes() {
+    let root = tempfile::tempdir().unwrap();
+    let kept = kept_by_k(&std::fs::canonicalize(root.path()).unwrap()).await;
+    let (k, b) = (start(&kept.k_home).await, start(&kept.b_home).await);
+    b.client().await.set_rule(copies(1)).await.unwrap();
+    wait_until("B hears K let go of its Copy", async || {
+        !held_by_k(&kept.b_home)
+    })
+    .await;
+    drop((k, b));
+    give(&kept.b_home, &kept.r_home).await;
+    let r = start_with(&kept.r_home, &[("FRIDRIVE_NO_COPY_MS", "200")]).await;
+    let mut client = r.client().await;
+    client.remove_device(&kept.b_key).await.unwrap();
+    wait_until("it is an Alert", async || {
+        no_copy(&r.status().await).is_some()
+    })
+    .await;
+    assert_eq!(no_copy(&r.status().await).unwrap().data, no_copy_of(1, 0));
+    assert_eq!(let_go(&kept.k_home), 1);
+
+    let _k = start(&kept.k_home).await;
+    wait_until("the Alert ends", async || {
+        no_copy(&r.status().await).is_none()
+    })
+    .await;
+    assert_eq!(r.status().await.unreached, None);
+    let got = kept.disk.with_file_name("got");
+    client.get(&kept.file, &got).await.unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), BYTES);
 }
 
 /// The Rule needs many Copies again that K let go of and holds for R, asleep:

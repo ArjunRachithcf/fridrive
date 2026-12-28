@@ -127,7 +127,7 @@ void main() {
         said(out()).single.details.first,
         'A place whose device was removed still holds a copy of 2 files. '
             'Under Places you see how to add it again.',
-        saveAgain,
+        '$mayStillHold $saveAgain',
       ]);
       final gone = said({
         'alerts': [
@@ -150,7 +150,8 @@ void main() {
       expect(notice.at, Section.files);
       expect(
         notice.details.last,
-        'No place holds a copy that can still be read. $saveAgain',
+        'No place is known to hold a copy that can still be read. '
+        '$mayStillHold $saveAgain',
       );
     });
 
@@ -206,8 +207,8 @@ void main() {
       expect(short(status), (Tone.good, 'No problems'));
       expect(
         line(live(status)).details.last,
-        '6 older versions of 6 files are out of reach: no place holds a '
-        'copy that can still be read.',
+        '6 older versions of 6 files are out of reach: no place is known to '
+        'hold a copy that can still be read.',
       );
     });
   });

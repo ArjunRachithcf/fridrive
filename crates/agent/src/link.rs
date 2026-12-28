@@ -136,6 +136,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::about::{About, Told};
 use crate::doubtful::{Doubtful, HeardOf, TRIES};
+use crate::forget::Peers as _;
 use crate::health::Health;
 
 const JOIN_ALPN: &[u8] = b"fridrive/join/2";
@@ -1373,6 +1374,14 @@ impl Links {
                     .is_ok_and(|ours| ours.includes(level));
                 if holds && self.joining() == Some(device) {
                     self.joined();
+                }
+                // Changes held back may have come since by a way that did not
+                // tell so, as a Catalog Copy read.
+                if self.health.lacks_changes_of(device)
+                    && let Some((_, Some(heads))) = self.last_round(device)
+                    && self.catalog.holds_heads(&heads).unwrap_or(false)
+                {
+                    self.health.holds_changes_of(device);
                 }
                 self.health.synced(device, true);
                 self.went_through(device, level.clone());

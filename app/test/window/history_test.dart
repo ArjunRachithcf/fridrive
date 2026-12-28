@@ -115,7 +115,9 @@ void main() {
     await open(tester, calls);
     expect(find.text('Out of reach'), findsOne);
     expect(
-      find.textContaining('No place holds a copy that can still be read.'),
+      find.textContaining(
+        'No place is known to hold a copy that can still be read.',
+      ),
       findsOne,
     );
     expect(find.text('Kept on'), findsNothing);

@@ -2863,19 +2863,18 @@ fn no_copy(out: &Unreachable, since_ms: u64) -> Option<Alert> {
     }
     if gone > 0 {
         why.push(format!(
-            "no Store holds a Copy of {} that can still be read, so FriDrive cannot give {} \
-             back. A file you still have is kept again once it is saved again at the same path \
-             in a watched folder",
+            "no Store is known to hold a Copy of {} that can still be read. A Device that has \
+             not synced since may still hold one, which counts again once it syncs. A file you \
+             still have is kept again once it is saved again at the same path in a watched folder",
             newest_of(gone),
-            if gone == 1 { "it" } else { "them" },
         ));
     }
     (files > 0).then(|| Alert {
         id: "no_copy".into(),
         kind: AlertKind::NoCopy,
         what: match files {
-            1 => "1 File has no Copy left that a Device reaches".into(),
-            n => format!("{n} Files have no Copy left that a Device reaches"),
+            1 => "1 File has no Copy left that a Device is known to reach".into(),
+            n => format!("{n} Files have no Copy left that a Device is known to reach"),
         },
         since_ms,
         why: why.join("; "),
