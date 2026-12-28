@@ -2097,18 +2097,25 @@ pub struct Unwatched {
     pub folder: PathBuf,
     /// How many Files the Library holds in it, those in `inner` left out.
     pub files: u64,
-    /// Whether it is not there now.
+    /// Whether it was missing, as `folders` says it: gone, or another disk is
+    /// in its place.
     #[serde(default, skip_serializing_if = "is_false")]
     pub missing: bool,
-    /// The watched folder it is in, whose Files these are still, so that
-    /// changes to them are recorded as before, or for one `missing` once it is
-    /// back; `None` when they no longer are.
+    /// The watched folder it is in, whose Files these are still, so that what
+    /// is there now is recorded, unless that one is missing itself; `None`
+    /// when they no longer are. The folder is no longer looked for on its own:
+    /// with `missing`, that its disk is back may be noticed only at the next
+    /// look at the whole of this one, as when the Agent starts, or on `add`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "wire_path::option"
     )]
     pub within: Option<PathBuf>,
+    /// Whether the folder in `within` is missing, so that nothing in it is
+    /// recorded until it is back, or accepted as it is with `add`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub within_missing: bool,
     /// The folders in it that are watched on their own, and still are.
     #[serde(
         default,

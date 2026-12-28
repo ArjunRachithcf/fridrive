@@ -137,12 +137,24 @@ fn fri_folders_lists_the_watched_folders_and_fri_unwatch_takes_one_out() {
     assert_eq!(
         said(&["unwatch", inner_]),
         format!(
-            "No longer watching {inner_} on its own. It is missing; its 1 File stays in the \
-             Library with its Versions and Copies. Once it is back it is part of {two_}, which \
-             is still watched.\n"
+            "No longer watching {inner_} on its own. It is missing, or another disk is there; \
+             its 1 File stays in the Library with its Versions and Copies. It is in {two_}, \
+             which is still watched, so what is there now is recorded. If its own disk comes \
+             back, `fri add {inner_}` has it looked at.\n"
         )
     );
     std::fs::rename(&away, &inner).unwrap();
+    said(&["add", inner_]);
+    std::fs::rename(&two, &away).unwrap();
+    assert_eq!(
+        said(&["unwatch", inner_]),
+        format!(
+            "No longer watching {inner_} on its own. Its 1 File stays in the Library with its \
+             Versions and Copies. It is in {two_}, which is missing: nothing there is recorded \
+             until that is back.\n"
+        )
+    );
+    std::fs::rename(&away, &two).unwrap();
     said(&["add", inner_]);
     assert_eq!(
         said(&["unwatch", two_]),

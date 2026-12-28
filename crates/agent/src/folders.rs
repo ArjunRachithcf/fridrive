@@ -104,7 +104,9 @@
 //! A watched folder it is in goes on with its Files. If the folder was missing,
 //! or was not looked at since, that one would take those not there for deleted,
 //! and hear of no change to the others: they are marked too, and the folder is
-//! looked at next, which takes the mark from each File found.
+//! looked at next, which takes the mark from each File found. If the one it is
+//! in is missing itself, nothing there is read or watched until that is back,
+//! or accepted with `fri add`, and then looked at whole.
 //!
 //! # The Trash and restoring
 //!
@@ -333,7 +335,7 @@ enum Msg {
     /// The watcher lost events; look at every watched folder again.
     Rescan,
     Add(PathBuf, oneshot::Sender<Result<(), String>>),
-    Remove(PathBuf, oneshot::Sender<Result<Option<PathBuf>, RpcError>>),
+    Remove(PathBuf, oneshot::Sender<Result<Removed, RpcError>>),
     Restore {
         path: PathBuf,
         pick: Pick,
@@ -343,6 +345,17 @@ enum Msg {
     /// The Library is closing: stop watching, letting go of the Catalog
     /// and the Vault.
     Stop,
+}
+
+/// What became of a folder no longer watched (`Folders::remove`).
+pub struct Removed {
+    /// Whether it was missing.
+    pub missing: bool,
+    /// The watched folder it is in, whose Files its Files are now, unless they
+    /// are skipped there.
+    pub within: Option<PathBuf>,
+    /// Whether that one is missing.
+    pub within_missing: bool,
 }
 
 /// Which Version of a File a restore brings back.
@@ -477,9 +490,8 @@ impl Folders {
     }
 
     /// Stops watching `folder`, as it was added; refused if it was not. See
-    /// the module docs. The watched folder it is in, if that one goes on
-    /// recording what is in it.
-    pub async fn remove(&self, folder: PathBuf) -> Result<Option<PathBuf>, RpcError> {
+    /// the module docs.
+    pub async fn remove(&self, folder: PathBuf) -> Result<Removed, RpcError> {
         let stopped = || {
             RpcError::new(RpcError::INTERNAL, "the folder watcher has stopped")
                 .because(Reason::WatcherStopped)
@@ -1409,24 +1421,30 @@ impl Source {
     }
 
     /// See `Folders::remove`.
-    fn remove(&mut self, folder: &Path) -> Result<Option<PathBuf>, RpcError> {
+    fn remove(&mut self, folder: &Path) -> Result<Removed, RpcError> {
         let Some(at) = self.folders.iter().position(|f| f == folder) else {
             let why = format!("{} is not a watched folder", folder.display());
             return Err(RpcError::new(RpcError::NOT_FOUND, why)
                 .because(Reason::NoSuchFolder)
                 .path(folder));
         };
-        let looked_at = self.present(folder) && !self.missing.contains(folder);
+        let present = self.present(folder);
+        let looked_at = present && !self.missing.contains(folder);
         let folder = self.folders.remove(at);
         // What the watched folder it is in, if any, makes of it from now on.
+        let above = self.watched_above(&folder).cloned();
+        let above_missing = above.as_ref().is_some_and(|above| !self.present(above));
         let excluded = match std::fs::symlink_metadata(&folder) {
+            // What is there may be another disk's.
+            _ if above_missing => None,
             Ok(meta) => self.excluded(&folder, Some(meta.file_type())),
-            Err(_) => self.excluded_above(&folder),
+            // Skipped by its name, once it is back.
+            Err(_) => self.excluded_above(&folder).or_else(|| {
+                let why = SkippedKind::CacheFolder;
+                cache_folder(&folder).then(|| Excluded::Skipped(folder.clone(), why))
+            }),
         };
-        let within = match excluded {
-            None => self.watched_above(&folder).cloned(),
-            Some(_) => None,
-        };
+        let goes_on = above.is_some() && !above_missing && excluded.is_none();
         let inner: Vec<PathBuf> = (self.folders.iter())
             .filter(|f| f.starts_with(&folder))
             .cloned()
@@ -1443,7 +1461,7 @@ impl Source {
                 [folder.as_os_str().as_bytes()],
             )
             .map_err(fail)?;
-            if within.is_none() || !looked_at {
+            if !goes_on || !looked_at {
                 self.mark_unrecorded_below(&folder, in_inner)?;
                 // A file may have taken the place of the folder.
                 tx.execute(
@@ -1462,7 +1480,7 @@ impl Source {
         self.folder_volumes.remove(&folder);
         self.missing.remove(&folder);
         self.trim_added(&folder);
-        let over = |path: &Path| within.is_none() && path.starts_with(&folder) && !in_inner(path);
+        let over = |path: &Path| !goes_on && path.starts_with(&folder) && !in_inner(path);
         let unwatched: Vec<PathBuf> = (self.watched.iter())
             .filter(|dir| match FOLDER_BY_FOLDER {
                 true => over(dir),
@@ -1486,10 +1504,14 @@ impl Source {
         self.new_keys.retain(|path, _| !over(path));
         self.deferred.retain(|path, _| !over(path));
         self.retry.retain(|path, _| !over(path));
-        if let Some(excluded) = excluded {
-            self.skip(excluded);
-        }
-        if within.is_some() && !looked_at {
+        let within = match excluded {
+            None => above,
+            Some(excluded) => {
+                self.skip(excluded);
+                None
+            }
+        };
+        if goes_on && !looked_at {
             self.later.insert(folder);
         }
         // With nothing to watch, no watcher is needed, nor missed.
@@ -1498,7 +1520,11 @@ impl Source {
             self.watched.clear();
             lock(&self.problems).remove(&(PathBuf::new(), Problem::Watch));
         }
-        Ok(within)
+        Ok(Removed {
+            missing: !present,
+            within_missing: within.is_some() && above_missing,
+            within,
+        })
     }
 
     fn saved_folders(&self) -> Result<Vec<(PathBuf, Option<Volume>)>, String> {

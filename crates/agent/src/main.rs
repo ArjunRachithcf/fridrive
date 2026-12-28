@@ -926,7 +926,7 @@ impl Agent {
             None => resolved(&folder)?,
         };
         // The Library is not held while a scan is waited for.
-        let within = folders.remove(folder.clone()).await?;
+        let removed = folders.remove(folder.clone()).await?;
         let inner: Vec<PathBuf> = (folders.added().into_iter())
             .filter(|f| f.starts_with(&folder) && *f != folder)
             .collect();
@@ -939,10 +939,11 @@ impl Agent {
             .filter(|f| !inner.iter().any(|inner| f.path.starts_with(inner)))
             .count() as u64;
         to_value(Unwatched {
-            missing: !folder.is_dir(),
             folder,
             files,
-            within,
+            missing: removed.missing,
+            within: removed.within,
+            within_missing: removed.within_missing,
             inner,
         })
     }

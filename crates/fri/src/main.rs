@@ -1299,10 +1299,17 @@ fn render_unwatched(unwatched: &Unwatched) -> String {
              Versions and Copies; changes to {them} are no longer recorded. \
              `fri add {folder}` watches it again.\n"
         ),
+        Some(within) if unwatched.within_missing => format!(
+            "No longer watching {folder} on its own. Its {files} {stay} in the Library with \
+             {their} Versions and Copies. It is in {}, which is missing: nothing there is \
+             recorded until that is back.\n",
+            within.display()
+        ),
         Some(within) if unwatched.missing => format!(
-            "No longer watching {folder} on its own. It is missing; its {files} {stay} in the \
-             Library with {their} Versions and Copies. Once it is back it is part of {}, which \
-             is still watched.\n",
+            "No longer watching {folder} on its own. It is missing, or another disk is there; \
+             its {files} {stay} in the Library with {their} Versions and Copies. It is in {}, \
+             which is still watched, so what is there now is recorded. If its own disk comes \
+             back, `fri add {folder}` has it looked at.\n",
             within.display()
         ),
         Some(within) => format!(

@@ -2143,6 +2143,7 @@ async fn a_folder_no_longer_watched_keeps_its_files_and_records_nothing_more() {
         files: 2,
         missing: false,
         within: None,
+        within_missing: false,
         inner: Vec::new(),
     };
     assert_eq!(unwatch(&agent, &first).await, gone);
@@ -2370,6 +2371,14 @@ async fn a_folder_no_longer_watched_in_a_skipped_one_is_skipped_again() {
     );
     assert_eq!(unwatch(&agent, &built).await.within, None);
     assert_eq!(agent.skipped().await, skipped);
+
+    // One skipped by its name is so though it is gone just now.
+    let modules = folder.join("node_modules");
+    write(modules.join("a.js"), "a");
+    agent.client().await.add(&modules).await.unwrap();
+    std::fs::remove_dir_all(&modules).unwrap();
+    let said = unwatch(&agent, &modules).await;
+    assert_eq!((said.missing, said.within), (true, None));
 }
 
 /// A folder that is gone can be un-watched, and is then no problem any more.
@@ -2432,6 +2441,73 @@ async fn a_missing_folder_is_un_watched_by_its_path_and_keeps_its_files() {
     assert_eq!(agent.paths(false).await, left);
 }
 
+/// Makes the watched `folder` missing from the next start of the Agent on: as
+/// if it had been on another disk when it was added.
+fn on_another_disk(home: &Path, folder: &Path) {
+    let index = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
+    let there = "UPDATE folders SET volume = x'00' WHERE path = ?1";
+    let changed = index.execute(there, [folder.as_os_str().as_encoded_bytes()]);
+    assert_eq!(changed.unwrap(), 1);
+}
+
+/// With another disk in the place of the outer folder too, nothing on it is
+/// read, un-watched or not, until `add` accepts it.
+#[tokio::test]
+async fn a_folder_un_watched_in_a_missing_one_has_nothing_read_there() {
+    let (_root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    let other = outer.with_file_name("other");
+    std::fs::create_dir(&other).unwrap();
+    for name in ["inner/a.txt", "inner/gone.txt"] {
+        write(outer.join(name), name);
+    }
+    let agent = started_with_library(&home).await;
+    for folder in [&outer, &inner, &other] {
+        agent.client().await.add(folder).await.unwrap();
+    }
+    drop(agent);
+    on_another_disk(&home, &outer);
+    on_another_disk(&home, &inner);
+    std::fs::write(inner.join("a.txt"), "of another disk").unwrap();
+    std::fs::write(inner.join("foreign.txt"), "of another disk").unwrap();
+    std::fs::remove_file(inner.join("gone.txt")).unwrap();
+    let agent = start(&home).await;
+    agent.wait_until(|s| s.problems_total == 2).await;
+
+    let said = unwatch(&agent, &inner).await;
+    assert_eq!((said.files, said.within), (2, Some(outer.clone())));
+    assert!(said.missing && said.within_missing);
+    std::fs::write(inner.join("a.txt"), "of another disk, edited").unwrap();
+    settle(&agent, &other, "b.txt").await;
+    let status = agent.status().await;
+    assert_eq!((status.files, status.versions, status.trashed), (3, 3, 0));
+
+    agent.client().await.add(&outer).await.unwrap();
+    agent.wait_for(4, 5).await;
+    assert_eq!(agent.status().await.trashed, 0);
+}
+
+/// Un-watched right after it went, before the watcher told of it: a folder's
+/// Files do not go to the Trash with the outer one's next look.
+#[tokio::test]
+async fn a_folder_that_just_went_keeps_its_files_once_un_watched() {
+    let (root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    write(inner.join("a.txt"), "a");
+    // With no watcher, nothing ever tells of it.
+    let no_watcher = root.path().join("no-watcher");
+    std::fs::write(&no_watcher, b"").unwrap();
+    let agent = start_with(&home, &[("FRIDRIVE_TEST_NO_WATCHER_FILE", &no_watcher)]).await;
+    agent.client().await.init().await.unwrap();
+    agent.client().await.add(&outer).await.unwrap();
+    agent.client().await.add(&inner).await.unwrap();
+    std::fs::rename(&inner, root.path().join("away")).unwrap();
+    let said = unwatch(&agent, &inner).await;
+    assert_eq!((said.missing, said.within), (true, Some(outer.clone())));
+    agent.client().await.add(&outer).await.unwrap();
+    wait_for_paths(&agent, &outer, &["inner/a.txt"]).await;
+}
+
 /// With another disk in its place, a folder is missing, and nothing tells of
 /// what changes there. Un-watched, it is the outer one's, as it is now.
 #[tokio::test]
@@ -2445,19 +2521,15 @@ async fn a_folder_another_disk_took_the_place_of_is_looked_at_once_un_watched() 
     agent.client().await.add(&outer).await.unwrap();
     agent.client().await.add(&inner).await.unwrap();
     drop(agent);
-    // As if it had been on another disk when it was added.
-    let index = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
-    let there = "UPDATE folders SET volume = x'00' WHERE path = ?1";
-    let changed = index.execute(there, [inner.as_os_str().as_encoded_bytes()]);
-    assert_eq!(changed.unwrap(), 1);
-    drop(index);
+    on_another_disk(&home, &inner);
     let agent = start(&home).await;
     agent.wait_until(|s| s.health == Health::Incomplete).await;
     std::fs::remove_file(inner.join("gone.txt")).unwrap();
     std::fs::write(inner.join("sub/a.txt"), "edited while missing").unwrap();
 
     let said = unwatch(&agent, &inner).await;
-    assert_eq!((said.missing, said.within), (false, Some(outer.clone())));
+    assert_eq!((said.missing, said.within), (true, Some(outer.clone())));
+    assert!(!said.within_missing);
     wait_for_edit(&agent, &inner.join("sub/a.txt"), 2).await;
     // Watched from then on, and no longer marked: a deletion is one.
     settle(&agent, &inner.join("sub"), "new.txt").await;
