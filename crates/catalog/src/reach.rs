@@ -44,6 +44,10 @@ fn out() -> String {
 const LEFT_BEHIND: &str = "copies.held = 1 AND copies.mapped = 1 AND copies.store IN
      (SELECT id FROM stores WHERE kind != 'vault' AND device IN (SELECT device FROM removed))";
 
+/// Picks, of `out_of_reach`, the newest Versions of their Files.
+const NEWEST: &str = "NOT EXISTS (SELECT 1 FROM versions
+     WHERE versions.file = out_of_reach.file AND versions.seq > out_of_reach.seq)";
+
 /// How many out of reach are many (`OutOfReach`).
 const MANY: usize = 10_000;
 
@@ -237,14 +241,12 @@ impl sealed::Run for OutOfReach {
         }
         out.stores.sort_by_key(|(store, _)| store.0);
         out.gone = (out.versions.len() - held.len()) as u64;
-        let mut stmt = db.prepare_cached(
+        let mut stmt = db.prepare_cached(&format!(
             "SELECT version, (SELECT trashed FROM listed WHERE listed.file = out_of_reach.file)
                  AS trashed
              FROM out_of_reach INDEXED BY out_of_reach_by_file
-             WHERE NOT EXISTS (SELECT 1 FROM versions
-                     WHERE versions.file = out_of_reach.file AND versions.seq > out_of_reach.seq)
-                 AND trashed IS NOT NULL",
-        )?;
+             WHERE {NEWEST} AND trashed IS NOT NULL"
+        ))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             if row.get(1)? {
@@ -255,6 +257,25 @@ impl sealed::Run for OutOfReach {
             out.newest_gone += u64::from(!held.contains(&VersionId(row.get(0)?)));
         }
         Ok(out)
+    }
+}
+
+/// Whether a File, those in the Trash left out, has no Copy left of its newest
+/// Version that a Device reaches (`Unreachable::newest`): it stops at the
+/// first, for who asks after every change.
+pub struct WithoutCopy;
+
+impl Query for WithoutCopy {}
+
+impl sealed::Run for WithoutCopy {
+    type Output = bool;
+    fn run(&self, db: &Connection) -> Result<bool> {
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT 1 FROM out_of_reach INDEXED BY out_of_reach_by_file
+             WHERE {NEWEST}
+                 AND (SELECT trashed FROM listed WHERE listed.file = out_of_reach.file) = 0"
+        ))?;
+        Ok(stmt.exists([])?)
     }
 }
 

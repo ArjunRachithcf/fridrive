@@ -294,6 +294,7 @@ enum AlertKind {
   catalogCopyFailing,
   vaultDamaged,
   copiesUnchecked,
+  noCopy,
   other,
 }
 
@@ -464,6 +465,10 @@ class Alert {
   int? get lost => _data['lost'] as int?;
   bool get unmended => _data['unmended'] == true;
   int? get unchecked => _data['unchecked'] as int?;
+  int? get files => _data['files'] as int?;
+
+  /// How many of [files] a place holds whose Device was removed.
+  int get leftBehind => _data['left_behind'] as int? ?? 0;
 }
 
 /// Something not watched or recorded, or else wrong on this Device. [what]

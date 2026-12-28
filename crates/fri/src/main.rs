@@ -2024,8 +2024,10 @@ fn render_versions(file: &FileVersions) -> String {
         if i + 1 == file.versions.len() {
             out.push_str("  (newest)");
         }
-        if version.unreached.is_some() {
-            out.push_str("  (no Device reaches a Copy)");
+        match &version.unreached {
+            None => {}
+            Some(held) if held.is_empty() => out.push_str("  (no Copy left)"),
+            Some(_) => out.push_str("  (no Device reaches a Copy)"),
         }
         out.push('\n');
     }
@@ -2385,6 +2387,8 @@ fn next_step(alert: &Alert, status: &Status) -> String {
              again in its folder"
                 .into()
         }
+        // What lists them, and the Store to add, is said there.
+        (AlertKind::NoCopy, _) => "; see `No Copy` below".into(),
         (AlertKind::StoreUnreached, Some(store)) => {
             format!(": `fri store remove --lost {store}`")
         }

@@ -12,16 +12,16 @@
 //! event numbered, all with the Library held: a `status` read after says
 //! which events it already shows (`Status::events_seq`). On a Device with
 //! no Library yet it tells only the requests to join it made. While no
-//! client listens it does nothing. Each connection that subscribed has its own
-//! `forward` task, which writes the events to it as JSON-RPC
-//! notifications.
+//! client listens it only keeps since when Files have no Copy left. Each
+//! connection that subscribed has its own `forward` task, which writes the
+//! events to it as JSON-RPC notifications.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use fridrive_catalog::{Devices, Jobs, LibraryRule, ReviewQueue, StoreId, Stores};
+use fridrive_catalog::{Devices, Jobs, LibraryRule, ReviewQueue, StoreId, Stores, WithoutCopy};
 use fridrive_protocol::{
     Alert, AlertKind, DeviceEntry, Event, JoinAsking, JoinOut, Notification, Pushed, Rule,
     StoreStatus, SyncStatus, Unmeetable,
@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::library::Library;
 use crate::{
-    Agent, HealthNow, current_stores, device_entries, joins_asked, now_ms, own_disk,
+    Agent, AlertsOf, HealthNow, current_stores, device_entries, joins_asked, now_ms, own_disk,
     rule_catching_up, rule_of, syncs, unmeetable, vault_disk,
 };
 
@@ -141,8 +141,24 @@ pub async fn publish(agent: Arc<Agent>) {
         };
         if agent.events.receiver_count() > 0 {
             round(&agent, catalog_changed).await;
+        } else {
+            time_no_copy(&agent).await;
         }
         tokio::time::sleep(LOOK_GAP).await;
+    }
+}
+
+/// Keeps since when Files have no Copy left, which `round` does as it works
+/// out the Alerts: else the wait before that Alert would only start with the
+/// first client to ask.
+async fn time_no_copy(agent: &Agent) {
+    if let Some(library) = agent.library.lock().await.as_ref() {
+        let catching_up = rule_catching_up(library);
+        let seen = (library.catalog.read(WithoutCopy))
+            .and_then(|any| agent.no_copy_for_long(library, any, catching_up, now_ms()));
+        if let Err(e) = seen {
+            eprintln!("fridrive-agent: cannot tell which Files have no Copy: {e}");
+        }
     }
 }
 
@@ -221,11 +237,20 @@ fn look(
     let now_ms = now_ms();
     let unmeetable = rule.and_then(|rule| unmeetable(rule, &current_stores(&stores, &devices)));
     let doing = library.health.stores();
-    let alerts = agent.alerts(library, &stores, &doing, rule, unmeetable.as_ref(), now_ms)?;
+    // Read once, so the Alerts and the Rule go by the same.
+    let rule_catching_up = rule_catching_up(library);
+    let of = AlertsOf {
+        stores: &stores,
+        doing: &doing,
+        unmet: rule.zip(unmeetable.as_ref()),
+        out: None,
+        catching_up: rule_catching_up,
+    };
+    let alerts = agent.alerts(library, of, now_ms)?;
     let rule = RuleNow {
         rule: rule.map(rule_of),
         unmeetable,
-        rule_catching_up: rule_catching_up(library),
+        rule_catching_up,
     };
     let health = (agent.health(library))
         .map(|(health, _)| health)

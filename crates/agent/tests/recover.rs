@@ -912,7 +912,13 @@ impl FromTwoDisks {
 
 #[tokio::test]
 async fn packs_gone_from_the_stores_after_a_recovery_are_found_without_any_fetch() {
-    let mut t = FromTwoDisks::recovered().await;
+    let mut t = FromTwoDisks::recovered_with(&[("FRIDRIVE_NO_COPY_MS", "200")]).await;
+    let no_copy = |s: &Status| {
+        let mut alerts = s.alerts.iter().filter(|a| a.kind == AlertKind::NoCopy);
+        let files = alerts.next().map(|a| a.data.files);
+        assert!(alerts.next().is_none(), "one Alert at most: {s:#?}");
+        files.flatten()
+    };
     // While the packs are there the Copies count, check after check.
     let before = stores_of(&mut t.client, &t.tax).await;
     for _ in 0..3 {
@@ -942,6 +948,7 @@ async fn packs_gone_from_the_stores_after_a_recovery_are_found_without_any_fetch
         "only the emptied disk's Copy is lost"
     );
     assert_eq!(status.files_short, 0);
+    assert_eq!(no_copy(&status), None);
 
     // Then from the other.
     for pack in &t.packs[1] {
@@ -952,6 +959,13 @@ async fn packs_gone_from_the_stores_after_a_recovery_are_found_without_any_fetch
     let unreached = status.unreached.unwrap();
     assert_eq!((unreached.versions, unreached.gone), (1, 1));
     assert_eq!((status.files_short, unreached.newest_gone), (0, 1));
+    status_until(&mut t.client, |s| no_copy(s) == Some(1)).await;
+
+    // The very file saved in a watched folder is a Copy of it again.
+    let watched = t.tax.parent().unwrap();
+    t.client.add(watched).await.unwrap();
+    let status = status_until(&mut t.client, |s| no_copy(s).is_none()).await;
+    assert_eq!((status.files, status.unreached), (2, None));
 }
 
 /// A lost Device's second disk, not given to the recovery: once the Device

@@ -528,6 +528,18 @@ fn copies_that_cannot_be_checked_go_with_their_store_and_alert() {
 }
 
 #[test]
+fn files_with_no_copy_left_go_as_an_alert_with_how_many() {
+    let alert = json!({
+        "id": "no_copy", "kind": "no_copy", "what": "w", "since_ms": 1, "why": "y",
+        "data": {"files": 3, "left_behind": 2},
+    });
+    let read: fridrive_protocol::Alert = serde_json::from_value(alert.clone()).unwrap();
+    assert_eq!(read.kind, fridrive_protocol::AlertKind::NoCopy);
+    assert_eq!((read.data.files, read.data.left_behind), (Some(3), Some(2)));
+    assert_eq!(serde_json::to_value(&read).unwrap(), alert);
+}
+
+#[test]
 fn a_cost_is_asked_by_what_it_is_of_and_a_step_without_one_reads() {
     let of = |of: CostOf| serde_json::to_value(of).unwrap();
     assert_eq!(of(CostOf::Device("ab".into())), json!({"device": "ab"}));

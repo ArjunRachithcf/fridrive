@@ -108,6 +108,36 @@ void main() {
       expect(place.tone, Tone.trouble);
     });
 
+    test('is said once, its Alert with it, and by that alone where only that '
+        'is known', () {
+      final alert = _alert('no_copy', data: {'files': 6, 'left_behind': 2});
+      final both = {
+        ...out(),
+        'alerts': [alert],
+      };
+      expect(words(said(both).single), words(said(out()).single));
+      expect(short(both), (Tone.trouble, '6 files out of reach'));
+
+      final alone = said({
+        'alerts': [alert],
+      }).single;
+      expect((alone.tone, alone.at), (Tone.trouble, Section.places));
+      expect(alone.title, '6 files are out of reach');
+      expect(alone.details, [
+        said(out()).single.details.first,
+        'A place whose device was removed still holds a copy of 2 files. '
+            'Under Places you see how to add it again.',
+        saveAgain,
+      ]);
+      final gone = said({
+        'alerts': [
+          _alert('no_copy', data: {'files': 1, 'left_behind': 0}),
+        ],
+      }).single;
+      expect((gone.title, gone.at), ('1 file is out of reach', Section.files));
+      expect(gone.details, hasLength(2));
+    });
+
     test('beside what waits is said first', () {
       final status = out(short: 3);
       expect(short(status).$2, '6 files out of reach');

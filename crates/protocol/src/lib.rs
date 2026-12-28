@@ -1748,10 +1748,11 @@ pub enum FailingKind {
 /// Copy that reads its Copies, a Store not reached for long, a Rule
 /// the Library's Stores cannot meet, one Alert however many Files it
 /// leaves short (ADR 0022, P5), Versions damaged in this Device's
-/// Vault and not mended (#201), or Copies in a Store that cannot be checked
-/// (#360). A client shows it from `kind`, `store`
-/// and `data`; `what` and `why` say it in English for one that does not
-/// know the kind, and name no command to run (ADR 0026).
+/// Vault and not mended (#201), Copies in a Store that cannot be checked
+/// (#360), or Files with no Copy left of their newest Version (#287). A
+/// client shows it from `kind`, `store` and `data`; `what` and `why` say it
+/// in English for one that does not know the kind, and name no command to
+/// run (ADR 0026).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     /// The same while the Alert lasts, and for the same thing wrong, such
@@ -1810,6 +1811,13 @@ pub enum AlertKind {
     /// over an hour, and so do not count (`StoreStatus::unchecked`); `why`
     /// says which Catalog Copy there does not read.
     CopiesUnchecked,
+    /// `AlertData::files` Files, those in the Trash left out, have no Copy
+    /// left of their newest Version that a Device of the Library reaches
+    /// (`Unreached::newest`). One Alert however many they are, raised once
+    /// there have been such Files for ten minutes on end while this Agent ran,
+    /// not each of them for that long: `Alert::since_ms` is when it saw the
+    /// first. `ListFiles::unreached` lists them.
+    NoCopy,
     /// A kind this client does not know, from a newer Agent.
     #[default]
     #[serde(other)]
@@ -1847,6 +1855,14 @@ pub struct AlertData {
     /// `CopiesUnchecked`: how many Copies cannot be checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unchecked: Option<u64>,
+    /// `NoCopy`: how many Files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    /// `NoCopy`: how many of `files` have a Copy in a Store whose Device was
+    /// removed (`Unreached::stores`), which counts again once a Device adds
+    /// that Store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_behind: Option<u64>,
 }
 
 impl AlertData {
@@ -3509,7 +3525,7 @@ const QUEUED_EVENTS: usize = 1024;
 /// One message from the Agent: the reply to a call, or an event.
 enum Incoming {
     Reply(Response),
-    Event(Pushed),
+    Event(Box<Pushed>),
 }
 
 impl Client {
@@ -3631,7 +3647,7 @@ impl Client {
             loop {
                 match self.incoming().await? {
                     Incoming::Reply(response) => break Ok::<_, ClientError>(response),
-                    Incoming::Event(pushed) => self.keep(pushed),
+                    Incoming::Event(pushed) => self.keep(*pushed),
                 }
             }
         };
@@ -3681,7 +3697,7 @@ impl Client {
         let bad = |e: serde_json::Error| ClientError::BadReply(e.to_string());
         if message.get("id").is_none() {
             let notification: Notification = serde_json::from_value(message).map_err(bad)?;
-            return Ok(Incoming::Event(notification.params));
+            return Ok(Incoming::Event(Box::new(notification.params)));
         }
         serde_json::from_value(message)
             .map(Incoming::Reply)
@@ -3736,10 +3752,10 @@ impl Client {
                 None => match self.incoming().await? {
                     Incoming::Event(pushed) => match pushed.event {
                         Event::OperationEnded { .. } | Event::OperationProgress { .. } => {
-                            self.keep(pushed);
+                            self.keep(*pushed);
                             continue;
                         }
-                        _ => pushed,
+                        _ => *pushed,
                     },
                     Incoming::Reply(_) => {
                         return Err(ClientError::BadReply("a reply came to no call".into()));
@@ -3809,7 +3825,7 @@ impl Client {
                 break ended;
             }
             let pushed = match self.incoming().await? {
-                Incoming::Event(pushed) => pushed,
+                Incoming::Event(pushed) => *pushed,
                 Incoming::Reply(_) => {
                     return Err(ClientError::BadReply("a reply came to no call".into()));
                 }
