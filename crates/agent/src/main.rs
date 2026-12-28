@@ -725,10 +725,11 @@ impl Agent {
             None => library.catalog.read(WithoutCopy)?,
         };
         if let Some(since_ms) = self.no_copy_for_long(library, any, catching_up, now_ms)? {
+            let alone = library.catalog.read(Devices)?.len() == 1;
             // Counted only now, as that takes long where all is lost.
             alerts.extend(match out {
-                Some(out) => no_copy(out, since_ms),
-                None => no_copy(&library.catalog.read(OutOfReach)?, since_ms),
+                Some(out) => no_copy(out, alone, since_ms),
+                None => no_copy(&library.catalog.read(OutOfReach)?, alone, since_ms),
             });
         }
         let mut since = self.unmeetable_since.lock().expect("never poisoned");
@@ -2932,8 +2933,9 @@ fn already_a_store(place: &str, store: Option<StoreId>, device: DeviceId) -> Rpc
 }
 
 /// The Alert that Files have had no Copy left of their newest Version since
-/// `since_ms`, unless none of those `out` of reach is one.
-fn no_copy(out: &Unreachable, since_ms: u64) -> Option<Alert> {
+/// `since_ms`, unless none of those `out` of reach is one. `alone`, this is the
+/// Library's only Device, so no other may hold one still.
+fn no_copy(out: &Unreachable, alone: bool, since_ms: u64) -> Option<Alert> {
     let (files, gone) = (out.newest, out.newest_gone);
     let left_behind = files - gone;
     let newest_of = |n: u64| match (n == files, n) {
@@ -2951,10 +2953,16 @@ fn no_copy(out: &Unreachable, since_ms: u64) -> Option<Alert> {
     }
     if gone > 0 {
         why.push(format!(
-            "no Store is known to hold a Copy of {} that can still be read. A Device that has \
-             not synced since may still hold one, which counts again once it syncs. A file you \
-             still have is kept again once it is saved again at the same path in a watched folder",
+            "no Store is known to hold a Copy of {} that can still be read. {}A file you still \
+             have is kept again once it is saved again at the same path in a watched folder",
             newest_of(gone),
+            match alone {
+                true => "",
+                false => {
+                    "A Device that has not synced since may still hold one, which counts again \
+                     once it syncs. "
+                }
+            },
         ));
     }
     (files > 0).then(|| Alert {

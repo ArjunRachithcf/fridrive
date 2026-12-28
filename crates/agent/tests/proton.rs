@@ -4637,27 +4637,12 @@ async fn held_versions_give_way_once_what_is_on_its_way_took_too_long() {
         ("FRIDRIVE_TEST_DISK_BYTES", "10000000"),
         ("FRIDRIVE_ROOM_WAIT_MS", "3000"),
     ];
-    let s = holds_for_s(&dirs, &env, &[3 * MB / 2], async |b| {
-        assert!(b.add_store(&dirs.disk, true).await.unwrap().is_some());
-        b.add_proton_store(FOLDER).await.unwrap();
-        let rule = Rule {
-            min_copies: 3,
-            media: 1,
-            offsite: 1,
-        };
-        b.set_rule(rule).await.unwrap();
-    })
-    .await;
+    let s = holds_beside_two_stores(&dirs, &env).await;
     dirs.hold();
-    let on_disk = || {
-        let disk = store_of(&dirs.home, false);
-        let held = holders(&dirs.home);
-        held.iter().filter(|held| held.contains(&disk)).count()
-    };
     for n in 0..2 {
         let new = noise(5 * MB / 2 + MB / 10, 20 + n);
         std::fs::write(dirs.watched.join(format!("new{n}.bin")), new).unwrap();
-        until("it is on the disk", || on_disk() == 2 + n as usize).await;
+        until("it is on the disk", || on_disk(&dirs) == 2 + n as usize).await;
         // Gone from the Vault again, on its way to Proton Drive all the while.
         tokio::time::sleep(Duration::from_secs(1)).await;
         until("one waits to be put", || {
@@ -4668,6 +4653,88 @@ async fn held_versions_give_way_once_what_is_on_its_way_took_too_long() {
     assert_eq!(held(&dirs), 0);
     dirs.release();
     every_version_has(&s.a_home, 3, 3).await;
+}
+
+/// `holds_for_s` of one File, with the Rule asking for a Copy on B's disk and one
+/// in Proton Drive too.
+async fn holds_beside_two_stores(dirs: &Dirs, env: &[(&str, &str)]) -> HoldsForS {
+    holds_for_s(dirs, env, &[3 * MB / 2], async |b| {
+        assert!(b.add_store(&dirs.disk, true).await.unwrap().is_some());
+        b.add_proton_store(FOLDER).await.unwrap();
+        let rule = Rule {
+            min_copies: 3,
+            media: 1,
+            offsite: 1,
+        };
+        b.set_rule(rule).await.unwrap();
+    })
+    .await
+}
+
+/// How many Versions B's disk holds.
+fn on_disk(dirs: &Dirs) -> usize {
+    let disk = store_of(&dirs.home, false);
+    let held = holders(&dirs.home);
+    held.iter().filter(|held| held.contains(&disk)).count()
+}
+
+/// Two Files of A's: both Stores have room for the first at once, but the disk
+/// has none for the second while the first is here for Proton Drive, unless what
+/// is held gives way.
+fn save(dirs: &Dirs, second: bool) {
+    let (name, len) = match second {
+        false => ("first.bin", 8 * MB / 5),
+        true => ("second.bin", 33 * MB / 10),
+    };
+    std::fs::write(dirs.watched.join(name), noise(len, 20 + len as u64)).unwrap();
+}
+
+/// Nor for what is left of a put that failed, which is not on its way (#415).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn held_versions_give_way_beside_what_a_failed_put_left() {
+    let dirs = dirs();
+    let env = [("FRIDRIVE_TEST_DISK_BYTES", "10000000")];
+    let s = holds_beside_two_stores(&dirs, &env).await;
+    dirs.hold();
+    let before = uploads(&dirs).len();
+    save(&dirs, false);
+    until("the first is on the disk", || on_disk(&dirs) == 2).await;
+    until("and being put", || uploads(&dirs).len() > before).await;
+    save(&dirs, true);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!((on_disk(&dirs), held(&dirs)), (2, 1), "one is on its way");
+    std::fs::write(dirs.account.join("offline"), b"").unwrap();
+    dirs.release();
+    until("the second is on the disk", || on_disk(&dirs) == 3).await;
+    assert_eq!(held(&dirs), 0);
+    std::fs::remove_file(dirs.account.join("offline")).unwrap();
+    every_version_has(&s.a_home, 3, 3).await;
+}
+
+/// But once it is put again it is, though nothing is downloaded for it (#415).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn held_versions_stay_while_what_a_failed_put_left_is_put_again() {
+    let dirs = dirs();
+    let env = [("FRIDRIVE_TEST_DISK_BYTES", "10000000")];
+    let s = holds_beside_two_stores(&dirs, &env).await;
+    let before = uploads(&dirs).len();
+    std::fs::write(dirs.account.join("full"), b"").unwrap();
+    save(&dirs, false);
+    until("the first is on the disk", || on_disk(&dirs) == 2).await;
+    until("a put failed", || uploads(&dirs).len() > before + 1).await;
+    dirs.hold();
+    std::fs::remove_file(dirs.account.join("full")).unwrap();
+    let failed = uploads(&dirs).len();
+    until("it is put again", || uploads(&dirs).len() > failed).await;
+    save(&dirs, true);
+    until("B knows of the second", || copies(&dirs.home).len() == 3).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!((on_disk(&dirs), held(&dirs)), (2, 1), "one is on its way");
+    dirs.release();
+    every_version_has(&s.a_home, 3, 3).await;
+    assert_eq!(held(&dirs), 1, "each fitted in turn");
 }
 
 /// Nor is one retired for it on its own once the code is typed back, which is

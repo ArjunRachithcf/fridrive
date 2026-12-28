@@ -280,6 +280,7 @@ class _FileStageState extends State<FileStage> {
                     if (left.contains(store.id)) store,
                 ],
                 names,
+                elsewhere: mayStillHold(widget.live.status),
                 newest: at == last,
                 onDisk: file.onDiskVersion == version.id,
                 folder: folderNameOf(file.path),
@@ -601,6 +602,7 @@ class _OutOfReach extends StatelessWidget {
   const _OutOfReach(
     this.places,
     this.names, {
+    required this.elsewhere,
     required this.newest,
     required this.onDisk,
     required this.folder,
@@ -610,6 +612,9 @@ class _OutOfReach extends StatelessWidget {
   /// Those that hold it still, though no Device reaches them.
   final List<StoreStatus> places;
   final Names names;
+
+  /// [mayStillHold].
+  final String? elsewhere;
   final bool newest;
 
   /// Whether the file on this Device is this Version.
@@ -635,9 +640,10 @@ class _OutOfReach extends StatelessWidget {
                         '${places.length == 1 ? 'has' : 'have'} a copy, and no '
                         'device reaches ${places.length == 1 ? 'it' : 'them'}.',
                     ...{for (final store in places) addAgain(store)},
-                  ] else
-                    'No place is known to hold a copy that can still be read. '
-                        '$mayStillHold',
+                  ] else ...[
+                    'No place is known to hold a copy that can still be read.',
+                    ?elsewhere,
+                  ],
                   if (onDisk)
                     'The file on this device is this version still: save it '
                         'again, and FriDrive keeps a copy of it.'
