@@ -324,8 +324,8 @@ String _notByItself(int count) {
 }
 
 /// What no Device reaches a Copy of, with what brings it back. None where that
-/// is Versions in the Trash or older ones that no place holds any more: nothing can be done, and
-/// the Files have their newest.
+/// is only Versions in the Trash or older ones that no place is known to hold:
+/// it asks for nothing, as the Files have their newest.
 Notice? outOfReach(Status status, Names names) {
   final unreached = status.unreached;
   if (unreached == null || status.ruleCatchingUp) return null;
@@ -354,12 +354,15 @@ Notice? outOfReach(Status status, Names names) {
       if (newestGone > 0)
         '${places.isEmpty ? 'No place is known to hold a copy' : 'No place is '
                       'known to hold a copy of ${counted(newestGone, 'file')}'} that '
-            'can still be read. $mayStillHold $saveAgain',
+            'can still be read. ${_ifGone(status)}',
     ],
     at: places.isEmpty ? Section.files : Section.places,
     place: places.firstOrNull?.id,
   );
 }
+
+/// What may bring back what no place is known to hold.
+String _ifGone(Status status) => [?mayStillHold(status), saveAgain].join(' ');
 
 /// How a Device reaches [store] again, whose Device was removed.
 String addAgain(StoreStatus store) => switch (store.kind) {
@@ -369,10 +372,12 @@ String addAgain(StoreStatus store) => switch (store.kind) {
   _ => 'Connect it to a device of your library, and add it there under Places.',
 };
 
-/// A Device may hold whole still what it let go of (ADR 0022, #406).
-const mayStillHold =
-    'A device that has been off or away since may still have one: start '
-    'FriDrive there, and it counts again.';
+/// That another Device may hold whole still what it let go of (ADR 0022, #406);
+/// null in a library of one Device.
+String? mayStillHold(Status status) => status.devices < 2
+    ? null
+    : 'A device that has been off or away since may still have one: start '
+          'FriDrive there, and it counts again.';
 
 const saveAgain =
     'If you still have such a file, save it again under its name in the folder '
@@ -708,7 +713,7 @@ Notice _alert(
           'A place whose device was removed still holds a copy of '
               '${counted(alert.leftBehind, 'file')}. Under Places you see how '
               'to add it again.',
-        if (alert.leftBehind < (alert.files ?? 0)) '$mayStillHold $saveAgain',
+        if (alert.leftBehind < (alert.files ?? 0)) _ifGone(status),
       ],
     ),
     AlertKind.ruleUnmeetable => (

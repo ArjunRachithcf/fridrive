@@ -3826,7 +3826,7 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
     .any(|p| p.version == version && p.stores.contains(&vault));
     // Kept aside while it downloads, as for a transit fetch, so the two
     // never count on the same room.
-    let mut kept = 0;
+    let mut kept = None;
     let mut size = 0;
     if !held {
         size = match shared.catalog.read(VersionById(version)) {
@@ -3840,9 +3840,10 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
             no_room(shared, keeping, job, &short.why);
             return failed(keeping, short.why);
         }
-        kept = size.saturating_mul(2);
-        *reserved += kept;
+        let twice = size.saturating_mul(2);
+        *reserved += twice;
         drop(reserved);
+        kept = Some(Reserved(shared, twice));
         // Room for this one: failing no more, unless another has none.
         if keeping.no_room.remove(&job) && keeping.no_room.is_empty() {
             room_again(shared);
@@ -3879,10 +3880,8 @@ async fn keep_one(shared: &Shared, keeping: &mut Keeping) -> Result<Kept, String
         Ok(true)
     }
     .await;
-    let mut reserved = lock(&shared.reserved);
-    *reserved = reserved.saturating_sub(kept);
-    let waiting = *reserved;
-    drop(reserved);
+    drop(kept);
+    let waiting = *lock(&shared.reserved);
     match done {
         Ok(true) => {
             if keeping.no_room.is_empty() {
@@ -4066,6 +4065,17 @@ struct Passing<'a>(&'a Shared, StoreId);
 impl Drop for Passing<'_> {
     fn drop(&mut self) {
         lock(&self.0.passing).remove(&self.1);
+    }
+}
+
+/// Bytes kept aside in `Shared::reserved` for one Version being downloaded:
+/// once dropped they no longer are, however the download ended.
+struct Reserved<'a>(&'a Shared, u64);
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        let mut reserved = lock(&self.0.reserved);
+        *reserved = reserved.saturating_sub(self.1);
     }
 }
 
@@ -4518,8 +4528,7 @@ impl Worker {
             .map_err(|e| failed(&e))?
             .ok_or_else(|| failed(&"the Catalog has no such Version"))?
             .size;
-        let kept = size.saturating_mul(2);
-        {
+        let _reserved = {
             let mut reserved = lock(&shared.reserved);
             let found = room_for(&shared.here, size, *reserved);
             let mut wanted = lock(&shared.room_wanted);
@@ -4548,10 +4557,13 @@ impl Worker {
             self.short_since = self.short_since.filter(|(of, _)| *of != version);
             *wanted = wanted.filter(|w| (w.version, w.store) != (version, self.store));
             lock(&shared.passing).insert(self.store);
+            let kept = size.saturating_mul(2);
             *reserved += kept;
-        }
+            // Until it is on disk, if at all, where the next room check sees it.
+            Reserved(&shared, kept)
+        };
         let download = download_path(&shared.here).map_err(|e| failed(&e));
-        let written = download.and_then(|download| {
+        download.and_then(|download| {
             let handle = tokio::runtime::Handle::current();
             let fetched = handle.block_on(fetch_for_transit(&shared.here, version, &download));
             let written = fetched.map_err(|e| failed(&e)).and_then(|stored| {
@@ -4569,11 +4581,7 @@ impl Worker {
             });
             let _ = std::fs::remove_file(&download);
             written
-        });
-        // On disk now, if anything, where the next room check sees it.
-        let mut reserved = lock(&shared.reserved);
-        *reserved = reserved.saturating_sub(kept);
-        written
+        })
     }
 
     /// Deletes the file of every transit pack this worker made that no

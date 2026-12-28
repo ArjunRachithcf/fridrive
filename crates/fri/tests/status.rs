@@ -1675,7 +1675,7 @@ fn versions_out_of_reach_are_said_with_what_brings_them_back() {
         let rule = json!({"min_copies": 1, "media": 1, "offsite": 0});
         fake_agent(
             home.path(),
-            json!({"health": "ok", "rule": rule, "unreached": unreached}),
+            json!({"health": "ok", "devices": 2, "rule": rule, "unreached": unreached}),
         );
         text(fri(home.path(), &["status"]).stdout)
     };
@@ -1710,5 +1710,20 @@ fn versions_out_of_reach_are_said_with_what_brings_them_back() {
         older.contains("  1 Version: no Store is known to hold a Copy")
             && older.contains(" may, and it counts again once that syncs\n"),
         "{older}"
+    );
+
+    // No other Device may hold one where there is none.
+    let home = tempfile::tempdir().unwrap();
+    let unreached = json!({
+        "versions": 1, "files": 1, "waiting": 0, "newest": 0, "gone": 1, "newest_gone": 0,
+    });
+    fake_agent(
+        home.path(),
+        json!({"health": "ok", "devices": 1, "unreached": unreached}),
+    );
+    let alone = text(fri(home.path(), &["status"]).stdout);
+    assert!(
+        alone.contains("  1 Version: no Store is known to hold a Copy that can still be read\n"),
+        "{alone}"
     );
 }

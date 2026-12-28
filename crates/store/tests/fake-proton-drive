@@ -15,7 +15,8 @@
 #   sign-in-refused  `auth login` fails, as when the sign-in did not
 #              finish
 #   offline    every command fails, as without a network
-#   hold       uploads wait while it is there, as a slow upload does
+#   hold       uploads wait while it is there, as a slow upload does, each
+#              file that does added to held
 #   hold-after uploads of packs, not Catalog Copies' (catalog-*), wait while
 #              it is there once their files are in place, so a test can
 #              stop FriDrive between a put and what it records after
@@ -241,6 +242,7 @@ case "$1 $2" in
           fi
           ;;
       esac
+      [ -e "$root/hold" ] && basename "$local_file" >> "$root/held"
       wait_while "$root/hold"
       tmp="$root/uploading.$$"
       moved=$((moved + 1))
