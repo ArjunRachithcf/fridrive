@@ -111,6 +111,11 @@ enum Founding {
 }
 
 impl Library {
+    /// Where the Library is kept.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// Opens the Library in `home`, if this Device has one, and resumes
     /// watching its folders.
     pub async fn open(home: &Path) -> Result<Option<Library>, String> {

@@ -17,8 +17,9 @@
 //! One that may not know of a release this Vault holds no longer counts on no
 //! Copy another Vault keeps only as a last resort, neither when it tells what a
 //! removal or a retirement costs nor when it releases one itself
-//! (`doubtful::HeardOf`): one that heard nothing for half of `HOLD`, and one
-//! that joined after and still takes the Catalog.
+//! (`doubtful::HeardOf`): one that heard nothing for half of `HOLD`, one that
+//! holds changes of that Vault's Device back, and one that joined after and
+//! still takes the Catalog.
 //!
 //! What is held gives way, the longest held first, to a Version that needs the
 //! room to pass through into a Store the Rule lacks a Copy in ([`Room`]).
@@ -65,6 +66,8 @@ pub(crate) struct Holding {
     /// Since when `hold` was found over for each, the Device awake: by a clock
     /// that stands still while it sleeps, and by one that runs on.
     over: HashMap<VersionId, (Instant, Boot)>,
+    /// Those the Vault could not forget when it last tried.
+    not_freed: HashSet<VersionId>,
 }
 
 /// What [`Holding::over`] found.
@@ -91,7 +94,19 @@ impl Holding {
             since: HashMap::new(),
             last_chance: LAST_CHANCE.min(hold),
             over: HashMap::new(),
+            not_freed: HashSet::new(),
         }
+    }
+
+    /// The Vault tried to forget `tried`, and could not read a pack that
+    /// `unread` of them are in: none of those makes room.
+    pub fn tried(
+        &mut self,
+        tried: &HashSet<VersionId>,
+        unread: impl IntoIterator<Item = VersionId>,
+    ) {
+        self.not_freed.retain(|version| !tried.contains(version));
+        self.not_freed.extend(unread);
     }
 
     /// Those of `let_go` the Vault need not hold any more: held here again, or
@@ -113,6 +128,7 @@ impl Holding {
         .map_err(fail)?;
         self.since.retain(|version, _| gone.contains_key(version));
         self.over.retain(|version, _| gone.contains_key(version));
+        self.not_freed.retain(|version| gone.contains_key(version));
         let mut done: HashSet<VersionId> = (let_go.iter().copied())
             .filter(|version| !gone.contains_key(version))
             .collect();
@@ -150,11 +166,13 @@ impl Holding {
             if let Some(room) = room.filter(|room| lacks(&now, room.version, room.store)) {
                 let mut held: Vec<(u64, VersionId)> = (gone.iter())
                     .filter(|(version, _)| !may_go.contains(version) && !needed.contains(version))
+                    .filter(|(version, _)| !self.not_freed.contains(version))
                     .map(|(version, lost_ms)| (*lost_ms, *version))
                     .collect();
                 held.sort_by_key(|(lost_ms, version)| (*lost_ms, version.0));
                 let held = held.into_iter().map(|(_, version)| version).collect();
-                may_go.extend(gives_way(here, room.short, &may_go, held)?);
+                let going = may_go.difference(&self.not_freed).copied().collect();
+                may_go.extend(gives_way(here, room.short, &going, held)?);
             }
         }
         done.extend(may_go);
@@ -288,7 +306,7 @@ fn fail(e: fridrive_catalog::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -621,6 +639,7 @@ mod tests {
                 synced: self.devs[d].synced.clone(),
                 since_ms: self.time.now_ms().saturating_sub(half),
                 behind: self.devs[d].synced.is_empty(),
+                held_back: BTreeSet::new(),
             }
         }
 
@@ -1371,6 +1390,65 @@ mod tests {
         assert_eq!(gave(&library), [true, false, true, false]);
         library.forget_for(1, Some(room(lacking, 2))).await;
         assert_eq!(gave(&library), [true, false, true, false]);
+    }
+
+    /// What the Vault cannot forget, as a pack it is in cannot be read, makes no
+    /// room, be it held no more or given up for it: others go instead (#406).
+    #[tokio::test]
+    async fn what_cannot_be_forgotten_makes_no_room() {
+        let mut library = Library::new(HOLD).await;
+        library.record(0, vec![rule(2)]).await;
+        for _ in 0..3 {
+            library.save(0, &[1]).await;
+        }
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            library.put(0).await;
+            library.sync(1, 0).await;
+            library.round(1).await;
+            let new = |version: &&VersionId| !held.contains(*version);
+            let new = *library.devs[1].let_go.iter().find(new).unwrap();
+            held.push(new);
+            // Only the first is held no more by the end.
+            let days = if held.len() == 1 { 31 } else { 0 };
+            library.time.0.fetch_add(days * DAY, Ordering::SeqCst);
+        }
+        library.save(0, &[]).await;
+        library.sync(1, 0).await;
+        let room = Some(Room {
+            version: library.now(1).placements.last().unwrap().version,
+            store: library.devs[1].disk,
+            short: 1,
+        });
+        let heard_of = library.heard_of(1);
+        let dev = &mut library.devs[1];
+        dev.holding.last_chance = Duration::ZERO;
+        let now = library.time.now_ms();
+        let here = ThisDevice {
+            catalog: &dev.catalog,
+            vault: &library.any_vault,
+            device: dev.id,
+            vault_store: dev.vault,
+            reaches: &|_| false,
+            now: &|| now,
+            peers: &dev.heard,
+            boot: &|| Boot {
+                id: "first".into(),
+                ms: 1,
+            },
+        };
+        let mut over = |tried: &[usize], unread: &[usize]| {
+            let of = |which: &[usize]| which.iter().map(|&n| held[n]).collect::<HashSet<_>>();
+            dev.holding.tried(&of(tried), of(unread));
+            let over = (dev.holding).over(&here, &dev.home, &heard_of, &dev.let_go, room);
+            let done = over.unwrap().done;
+            held.iter().map(|v| done.contains(v)).collect::<Vec<_>>()
+        };
+        assert_eq!(over(&[], &[]), [true, false, false]);
+        assert_eq!(over(&[0], &[0]), [true, true, false]);
+        assert_eq!(over(&[0, 1], &[0, 1]), [true, false, true]);
+        // Read again.
+        assert_eq!(over(&[0], &[]), [true, false, false]);
     }
 
     /// A Version whose Copy was never recorded here, as one whose Job ended

@@ -4508,48 +4508,166 @@ async fn a_copy_let_go_before_a_recovery_is_heard_of_stays_let_go() {
     assert!(let_go());
 }
 
-/// B, whose disk is nearly full, holds two Versions it let go of for S, asleep.
+/// B, whose disk, as large as `disk` says, is nearly full, holds the Versions
+/// it let go of for S, asleep.
+struct HoldsForS {
+    a_home: PathBuf,
+    a: RunningAgent,
+    b: RunningAgent,
+    b_vault: StoreId,
+}
+
+const MB: usize = 1_000_000;
+
+/// A Library whose Rule asks for two Copies, in which A saved a File of each of
+/// `sizes`. B's Vault kept a Copy of each, and let it go once `stores` gave B
+/// its Stores; S does not hear of that.
+async fn holds_for_s(
+    dirs: &Dirs,
+    env: &[(&str, &str)],
+    sizes: &[usize],
+    stores: impl AsyncFnOnce(&mut Client),
+) -> HoldsForS {
+    let (a_home, a, b) = two_devices(dirs, env).await;
+    let mut a_client = a.client().await;
+    let s = join(dirs, &a, &dirs.home.with_file_name("s"), 3).await;
+    status_until(&mut b.client().await, |s| s.devices == 3).await;
+    drop(s);
+    a_client.set_rule(TWO_COPIES).await.unwrap();
+    for (n, size) in sizes.iter().enumerate() {
+        std::fs::write(
+            dirs.watched.join(format!("{n}.bin")),
+            noise(*size, 80 + n as u64),
+        )
+        .unwrap();
+    }
+    a_client.add(&dirs.watched).await.unwrap();
+    every_version_has(&dirs.home, sizes.len(), 2).await;
+    let b_vault = vault_of(&a_home, &this_device(&mut b.client().await).await);
+    let holding = HoldsForS {
+        a_home,
+        a,
+        b,
+        b_vault,
+    };
+    assert_eq!(holding.in_b(dirs), sizes.len());
+    stores(&mut holding.b.client().await).await;
+    until("B lets them go", || holding.in_b(dirs) == 0).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(held(dirs), sizes.len(), "held for S");
+    holding
+}
+
+impl HoldsForS {
+    /// How many Copies count in B's Vault.
+    fn in_b(&self, dirs: &Dirs) -> usize {
+        let held = holders(&dirs.home);
+        (held.iter())
+            .filter(|held| held.contains(&self.b_vault))
+            .count()
+    }
+}
+
+/// How many Versions B let go of and its Vault has not forgotten.
+fn held(dirs: &Dirs) -> usize {
+    let list = std::fs::read(dirs.home.join("let-go.json")).unwrap();
+    serde_json::from_slice::<Vec<[u8; 16]>>(&list)
+        .unwrap()
+        .len()
+}
+
 /// They give way to a File of A's that needs the room to pass through B into
 /// Proton Drive (#406): one, or both where they share a pack, as the Vault
 /// gives a pack back only once half of it is let go (ADR 0025).
 #[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
 #[tokio::test]
 async fn held_versions_give_way_to_one_that_passes_through() {
-    const MB: usize = 1_000_000;
     let dirs = dirs();
-    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "40000000")];
-    let (a_home, a, b) = two_devices(&dirs, &disk).await;
-    let mut a_client = a.client().await;
-    let s = join(&dirs, &a, &dirs.home.with_file_name("s"), 3).await;
-    status_until(&mut b.client().await, |s| s.devices == 3).await;
-    drop(s);
-    a_client.set_rule(TWO_COPIES).await.unwrap();
-    for (name, seed) in [("one.bin", 8), ("two.bin", 9)] {
-        std::fs::write(dirs.watched.join(name), noise(4 * MB, seed)).unwrap();
-    }
-    a_client.add(&dirs.watched).await.unwrap();
-    every_version_has(&dirs.home, 2, 2).await;
-    let b_vault = vault_of(&a_home, &this_device(&mut b.client().await).await);
-    let in_b = || {
-        let held = holders(&dirs.home);
-        held.iter().filter(|held| held.contains(&b_vault)).count()
-    };
-    assert_eq!(in_b(), 2);
-    b.client().await.add_proton_store(FOLDER).await.unwrap();
-    until("B lets both go", || in_b() == 0).await;
-    let held = || {
-        let list = std::fs::read(dirs.home.join("let-go.json")).unwrap();
-        serde_json::from_slice::<Vec<[u8; 16]>>(&list)
-            .unwrap()
-            .len()
-    };
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(held(), 2, "held for S");
-
-    std::fs::write(dirs.watched.join("three.bin"), noise(14 * MB + MB / 2, 10)).unwrap();
+    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "20000000")];
+    let s = holds_for_s(&dirs, &disk, &[2 * MB, 2 * MB], async |b| {
+        b.add_proton_store(FOLDER).await.unwrap();
+    })
+    .await;
+    std::fs::write(dirs.watched.join("new.bin"), noise(7 * MB + MB / 4, 10)).unwrap();
     every_version_has(&dirs.home, 3, 2).await;
-    assert!(held() < 2);
-    assert_eq!(in_b(), 0);
+    assert!(held(&dirs) < 2);
+    assert_eq!(s.in_b(&dirs), 0);
+}
+
+/// They do not to one of a backlog that finds no room only as another is on its
+/// way to Proton Drive: that one gives its room back once it is there (#406).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn held_versions_stay_where_a_backlog_fits_one_after_the_other() {
+    let dirs = dirs();
+    let disk = [("FRIDRIVE_TEST_DISK_BYTES", "20000000")];
+    let s = holds_for_s(&dirs, &disk, &[3 * MB], async |b| {
+        b.add_proton_store(FOLDER).await.unwrap();
+    })
+    .await;
+    // Saved while B is off, so it finds both to do at once.
+    let HoldsForS {
+        a_home, a: _a, b, ..
+    } = s;
+    drop(b);
+    dirs.hold();
+    for n in 0..2 {
+        let new = noise(5 * MB + MB / 5, 20 + n);
+        std::fs::write(dirs.watched.join(format!("new{n}.bin")), new).unwrap();
+    }
+    until("A holds them", || copies(&a_home).len() == 3).await;
+    let _b = start_with(&dirs.home, &dirs.cli, &disk).await;
+    until("one waits to be put", || {
+        !packs(&dirs.home.join("vault/transit")).is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(held(&dirs), 1, "while one is on its way");
+    dirs.release();
+    every_version_has(&dirs.home, 3, 2).await;
+    assert_eq!(held(&dirs), 1, "each fitted in turn");
+}
+
+/// But the room does not wait for ever for what never gets there (#406).
+#[cfg_attr(not(debug_assertions), ignore = "needs a debug build of the Agent")]
+#[tokio::test]
+async fn held_versions_give_way_once_what_is_on_its_way_took_too_long() {
+    let dirs = dirs();
+    let env = [
+        ("FRIDRIVE_TEST_DISK_BYTES", "20000000"),
+        ("FRIDRIVE_ROOM_WAIT_MS", "3000"),
+    ];
+    let s = holds_for_s(&dirs, &env, &[3 * MB], async |b| {
+        assert!(b.add_store(&dirs.disk, true).await.unwrap().is_some());
+        b.add_proton_store(FOLDER).await.unwrap();
+        let rule = Rule {
+            min_copies: 3,
+            media: 1,
+            offsite: 1,
+        };
+        b.set_rule(rule).await.unwrap();
+    })
+    .await;
+    dirs.hold();
+    let on_disk = || {
+        let disk = store_of(&dirs.home, false);
+        let held = holders(&dirs.home);
+        held.iter().filter(|held| held.contains(&disk)).count()
+    };
+    for n in 0..2 {
+        let new = noise(5 * MB + MB / 5, 20 + n);
+        std::fs::write(dirs.watched.join(format!("new{n}.bin")), new).unwrap();
+        until("it is on the disk", || on_disk() == 2 + n as usize).await;
+        // Gone from the Vault again, on its way to Proton Drive all the while.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        until("one waits to be put", || {
+            !packs(&dirs.home.join("vault/transit")).is_empty()
+        })
+        .await;
+    }
+    assert_eq!(held(&dirs), 0);
+    dirs.release();
+    every_version_has(&s.a_home, 3, 3).await;
 }
 
 /// Nor is one retired for it on its own once the code is typed back, which is

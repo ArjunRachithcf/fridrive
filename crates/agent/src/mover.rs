@@ -344,6 +344,11 @@ const PUTS_PER_CATALOG_COPY: usize = 16;
 /// Device decides it alike, from when the Copy was recorded.
 /// `FRIDRIVE_COPY_WAIT_MS` overrides it.
 const COPY_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a Version waits for the room that what passes through this Vault
+/// takes, before what is held of Versions let go makes it (#406): as long as a
+/// Copy waits before it is stuck. Each put and download ends far sooner, but
+/// others may begin all the while. `FRIDRIVE_ROOM_WAIT_MS` overrides it.
+const ROOM_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often each disk is checked for lost Copies.
 /// `FRIDRIVE_CHECK_MS` overrides it.
 const CHECK: Duration = Duration::from_secs(10 * 60);
@@ -551,7 +556,9 @@ pub fn start(
         home: home.to_owned(),
         replan: Notify::new(),
         reserved: Mutex::new(0),
+        passing: Mutex::new(HashSet::new()),
         room_wanted: Mutex::new(None),
+        room_wait: ms_from_env("FRIDRIVE_ROOM_WAIT_MS", ROOM_WAIT),
         workers: Mutex::new(HashMap::new()),
         stop: stop.clone(),
         not_whole: Mutex::new(HashSet::new()),
@@ -886,11 +893,17 @@ struct Shared {
     /// Bytes of the Vault's disk kept aside for Versions being fetched
     /// into transit packs, by every worker.
     reserved: Mutex<u64>,
-    /// The Version, with its size, a worker last had no room to pass through
-    /// into its Store, which what is held of Versions let go may make
-    /// (`Mover::room`). Only locked with `reserved` held, so one that found
-    /// room since asks for none.
-    room_wanted: Mutex<Option<(VersionId, StoreId, u64)>>,
+    /// The Stores whose workers have Versions on the Vault's disk, or room for
+    /// them, that they are about to put, and then give the room back
+    /// (`Passing`). One whose last put failed is not among them. Only locked
+    /// with `reserved` held, or alone.
+    passing: Mutex<HashSet<StoreId>>,
+    /// The Version a worker last had no room to pass through into its Store,
+    /// which what is held of Versions let go may make (`Mover::room`). Only
+    /// locked with `reserved` held, so one that found room since asks for none.
+    room_wanted: Mutex<Option<RoomWanted>>,
+    /// `ROOM_WAIT`, or what `FRIDRIVE_ROOM_WAIT_MS` says.
+    room_wait: Duration,
     /// Each worker, by its Store, and how to wake it.
     workers: Mutex<HashMap<StoreId, watch::Sender<()>>>,
     stop: watch::Receiver<bool>,
@@ -916,6 +929,13 @@ struct State {
 }
 
 impl Shared {
+    /// Whether room on the Vault's disk comes back by itself, `reserved` of it
+    /// kept aside: a Version is being downloaded, or about to be put and then
+    /// dropped here.
+    fn comes_back(&self, reserved: u64) -> bool {
+        reserved > 0 || !lock(&self.passing).is_empty()
+    }
+
     /// Records again each Copy this Vault holds whole that another Device
     /// recorded lost: only this Device can tell what its Vault holds. A
     /// recovered Device whose code was typed back while this one still
@@ -1321,6 +1341,7 @@ impl Shared {
                 unread_wait: None,
                 lens: HashMap::new(),
                 fetch_after: None,
+                short_since: None,
                 transit: HashMap::new(),
                 refused: HashSet::new(),
                 transit_packs: HashSet::new(),
@@ -2297,6 +2318,8 @@ impl Mover {
             Ok(None) => {}
             Ok(Some(forgotten)) => {
                 self.forget_failed = None;
+                let unread = (forgotten.forgot.unread_let_go.iter()).map(|id| VersionId(*id));
+                self.holding.tried(&ids, unread);
                 shared.forgotten(&forgotten.done.iter().map(|v| v.0).collect());
                 let unread = !forgotten.forgot.unread.is_empty();
                 let wait = match forgotten.forgot.waiting {
@@ -2562,10 +2585,19 @@ impl Mover {
 
     /// The room a worker's Version lacks to pass through this Vault now, if
     /// one asked for it since the last look: asked once each time it fails.
+    /// None while other Versions pass through, whose room comes back.
     fn room(&self) -> Option<Room> {
         let shared = &self.shared;
         let reserved = lock(&shared.reserved);
-        let (version, store, size) = lock(&shared.room_wanted).take()?;
+        let RoomWanted {
+            version,
+            store,
+            size,
+            waited,
+        } = lock(&shared.room_wanted).take()?;
+        if !waited && shared.comes_back(*reserved) {
+            return None;
+        }
         let short = room_for(&shared.here, size, *reserved).err()?;
         Some(Room {
             version,
@@ -4003,6 +4035,8 @@ struct Worker {
     /// Until when no Version is downloaded into the Vault, after a download
     /// failed: the Device holding it may be asleep, or still joining.
     fetch_after: Option<Instant>,
+    /// The Version that last found no room to pass through, and since when.
+    short_since: Option<(VersionId, Instant)>,
     /// The transit packs each fetch Job of this worker's has, until it ends.
     transit: HashMap<JobId, Vec<u32>>,
     /// The Versions found damaged in this Vault and said so, so each is
@@ -4013,6 +4047,26 @@ struct Worker {
     /// The puts of packs whose Copies were recorded since the Store last
     /// took a Catalog Copy from this worker: they count once it does.
     puts_uncounted: usize,
+}
+
+/// A Version a worker had no room for on the Vault's disk.
+#[derive(Clone, Copy)]
+struct RoomWanted {
+    version: VersionId,
+    store: StoreId,
+    size: u64,
+    /// Whether it waited for `ROOM_WAIT` for others passing through.
+    waited: bool,
+}
+
+/// While a Store's worker fetches and puts one batch: once dropped, the Store
+/// is no longer in `Shared::passing`, however that ended.
+struct Passing<'a>(&'a Shared, StoreId);
+
+impl Drop for Passing<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.passing).remove(&self.1);
+    }
 }
 
 /// Runs `worker` until the Agent stops or this Device no longer reaches
@@ -4235,6 +4289,7 @@ impl Worker {
         more: &dyn Fn(&fridrive_catalog::Job, &HashSet<JobId>) -> bool,
     ) -> Next {
         let shared = self.shared.clone();
+        let _passing = Passing(&shared, self.store);
         let handle = tokio::runtime::Handle::current();
         let mut leases = vec![lease];
         while leases.len() < JOBS_AT_ONCE {
@@ -4249,6 +4304,10 @@ impl Worker {
                 Ok(Some(lease)) => leases.push(lease),
                 _ => break,
             }
+        }
+        // Kept from before, their packs are put with this batch.
+        if (leases.iter()).any(|l| self.transit.contains_key(&l.job.job)) {
+            lock(&shared.passing).insert(self.store);
         }
         let mut group: Vec<(Lease, Vec<u32>)> = Vec::new();
         let mut fetched: Vec<(Lease, Vec<u32>)> = Vec::new();
@@ -4465,16 +4524,30 @@ impl Worker {
             let found = room_for(&shared.here, size, *reserved);
             let mut wanted = lock(&shared.room_wanted);
             if let Err(short) = found {
-                // What is held of Versions let go may make it by the next try
-                // (`Mover::room`, #406).
-                *wanted = Some((version, self.store, size));
-                drop((wanted, reserved));
-                if !lock(&shared.let_go).is_empty() {
-                    shared.replan.notify_one();
+                let since = (self.short_since.filter(|(of, _)| *of == version))
+                    .map_or_else(Instant::now, |(_, since)| since);
+                self.short_since = Some((version, since));
+                let waited = since.elapsed() >= shared.room_wait;
+                // The room that others passing through take, this batch's too,
+                // comes back by itself. With none, what is held of Versions let
+                // go may make it by the next try (`Mover::room`, #406).
+                if waited || !shared.comes_back(*reserved) {
+                    *wanted = Some(RoomWanted {
+                        version,
+                        store: self.store,
+                        size,
+                        waited,
+                    });
+                    drop((wanted, reserved));
+                    if !lock(&shared.let_go).is_empty() {
+                        shared.replan.notify_one();
+                    }
                 }
                 return Err(Fetched::Failed(short.why));
             }
-            *wanted = wanted.filter(|w| *w != (version, self.store, size));
+            self.short_since = self.short_since.filter(|(of, _)| *of != version);
+            *wanted = wanted.filter(|w| (w.version, w.store) != (version, self.store));
+            lock(&shared.passing).insert(self.store);
             *reserved += kept;
         }
         let download = download_path(&shared.here).map_err(|e| failed(&e));

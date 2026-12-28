@@ -749,6 +749,8 @@ struct KeptByK {
     disk: PathBuf,
 }
 
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
 const BYTES: &[u8] = b"B's, and kept in K's Vault";
 
 async fn kept_by_k(real: &Path) -> KeptByK {
@@ -765,6 +767,16 @@ async fn kept_by_k(real: &Path) -> KeptByK {
     b.client().await.add(&watched).await.unwrap();
     counts(&k, &file, 2).await;
     counts(&r, &file, 2).await;
+    // Until a sync ended level, R, just joined, counts on no last-resort Copy;
+    // and that one did is to outlast its Agent.
+    wait_until("R is level with K", async || {
+        let kept = std::fs::read(r_home.join("health.json")).unwrap_or_default();
+        serde_json::from_slice(&kept).is_ok_and(|kept: serde_json::Value| {
+            let devices = kept["devices"].as_object();
+            devices.is_some_and(|all| all.values().any(|d| d["last_sync_ms"].is_u64()))
+        })
+    })
+    .await;
     KeptByK {
         k_home,
         b_home,
@@ -1044,6 +1056,39 @@ async fn a_last_resort_copy_of_a_device_not_heard_of_for_long_is_not_counted_on(
     .await;
 }
 
+/// K let go of its Copy, with its clock far ahead, and holds it no longer. R
+/// syncs with K, and holds those changes back: it counts on no last-resort Copy
+/// of K's, nor once it started again and K sleeps (#406).
+#[tokio::test]
+async fn a_last_resort_copy_of_a_device_whose_changes_are_held_back_is_not_counted_on() {
+    let root = tempfile::tempdir().unwrap();
+    let real = std::fs::canonicalize(root.path()).unwrap();
+    let kept = kept_by_k(&real).await;
+    let clock = real.join("clock");
+    std::fs::write(&clock, (40 * DAY_MS).to_string()).unwrap();
+    let ahead = [("FRIDRIVE_TEST_CLOCK_FILE", clock.to_str().unwrap())];
+    let k = start_with(&kept.k_home, &ahead).await;
+    let b = start(&kept.b_home).await;
+    let r = start(&kept.r_home).await;
+    let mut client = r.client().await;
+    let of = CostOf::Device(kept.b_key.clone());
+    b.client().await.add_store(&kept.disk, true).await.unwrap();
+    wait_until("K lets go of its Copy", async || !held_by_k(&kept.k_home)).await;
+    let device = |s: &fridrive_protocol::SyncStatus| s.held_back.is_some();
+    wait_until("R holds K's changes back", async || {
+        r.status().await.syncs.iter().any(device)
+    })
+    .await;
+    // B's disk took a Copy, and goes with B.
+    let cost = client.cost(&of).await.unwrap();
+    assert_eq!((cost.copies, cost.versions_unreached), (2, 1));
+
+    drop((client, k, b, r));
+    let r = start(&kept.r_home).await;
+    let cost = r.client().await.cost(&of).await.unwrap();
+    assert_eq!((cost.copies, cost.versions_unreached), (2, 1));
+}
+
 /// Waits until R says the Vaults of K, B and R and the disk, as `named`, hold
 /// the one Version, no others, and no Job is open.
 async fn held_in(kept: &KeptByK, named: &[&str]) {
@@ -1079,7 +1124,14 @@ async fn a_copy_is_not_let_go_for_one_of_a_device_not_heard_of_for_long() {
     let env = [("FRIDRIVE_HOLD_MS", "8000"), ("FRIDRIVE_REACH_MS", "100")];
     let r = start_with(&kept.r_home, &env).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    r.client().await.set_rule(copies(2)).await.unwrap();
+    let mut client = r.client().await;
+    // Nor is the person told that it would.
+    let this = (client.devices().await.unwrap().devices.into_iter())
+        .find(|d| d.this)
+        .unwrap();
+    let effect = client.rule_effect(copies(2)).await.unwrap();
+    assert!(effect.let_go.iter().all(|l| l.device != this.device));
+    client.set_rule(copies(2)).await.unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
     held_in(&kept, &["k", "b", "r"]).await;
     let _k = start(&kept.k_home).await;
@@ -1105,7 +1157,8 @@ async fn a_store_is_not_retired_for_a_last_resort_copy_of_a_device_not_heard_of_
     held_in(&kept, &["k", "r", "disk"]).await;
     client.set_rule(copies(2)).await.unwrap();
     held_in(&kept, &["k", "disk"]).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Else R would record it again once K is silent.
+    wait_until("R's Vault forgets it", async || let_go(&kept.r_home) == 0).await;
     drop((k, r));
 
     std::fs::rename(&kept.disk, kept.disk.with_file_name("unplugged")).unwrap();

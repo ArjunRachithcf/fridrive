@@ -1183,11 +1183,14 @@ impl Links {
         let half = crate::let_go::hold().as_millis() as u64 / 2;
         let devices = self.catalog.read(Devices).map_err(|e| e.to_string())?;
         Ok(HeardOf {
-            synced: (devices.into_iter())
-                .filter_map(|device| Some((device, self.health.device(device).0?)))
+            synced: (devices.iter())
+                .filter_map(|&device| Some((device, self.health.device(device).0?)))
                 .collect(),
             since_ms: now_ms().saturating_sub(half),
             behind,
+            held_back: (devices.into_iter())
+                .filter(|&device| self.health.lacks_changes_of(device))
+                .collect(),
         })
     }
 

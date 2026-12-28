@@ -54,7 +54,7 @@ mod sign_in;
 mod takeover;
 mod wake;
 
-use doubtful::{TRIES, Uncounted};
+use doubtful::{HeardOf, TRIES, Uncounted, lost_stores};
 use folders::{Folders, Only, Pick, RestoreError};
 use fridrive_catalog::{
     Answer, Catalog, DeviceDetails, DeviceId, DeviceKey, DeviceName, Devices, Fact, FileId,
@@ -1289,9 +1289,10 @@ impl Agent {
             Some(_) => library.folders.at_home().map_err(internal)?,
             None => HashSet::new(),
         };
+        let heard_of = library.links.heard_of().map_err(internal)?;
         decide(&library.catalog, |view| {
             if seen.is_some() {
-                let now = rule_effect(view, library.device, &at_home, rule)?;
+                let now = rule_effect(view, library, &heard_of, &at_home, rule)?;
                 as_seen(&seen, &now.seen)?;
             }
             let set = Fact::RuleSet {
@@ -1314,8 +1315,9 @@ impl Agent {
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
         let at_home = library.folders.at_home().map_err(internal)?;
+        let heard_of = library.links.heard_of().map_err(internal)?;
         let effect =
-            (library.catalog).look(|view| rule_effect(view, library.device, &at_home, rule))?;
+            (library.catalog).look(|view| rule_effect(view, library, &heard_of, &at_home, rule))?;
         to_value(effect)
     }
 
@@ -3613,14 +3615,18 @@ fn rule_asked(params: Value) -> Result<(fridrive_catalog::Rule, Option<String>),
     }
 }
 
-/// What setting `rule` would do, as the Device `this`, on which the Files
-/// `at_home` are at home, knows.
+/// What setting `rule` would do, as this Device of `library`, on which the
+/// Files `at_home` are at home, knows, having heard of the others as `heard_of`
+/// tells. Which Copies each other Device releases none for, as it did not hear
+/// of their Device for long, is not known here.
 fn rule_effect(
     view: &View,
-    this: DeviceId,
+    library: &Library,
+    heard_of: &HeardOf,
     at_home: &HashSet<FileId>,
     rule: fridrive_catalog::Rule,
 ) -> Result<RuleEffect, RpcError> {
+    let this = library.device;
     let before = view.read(LibraryRule).map_err(internal)?;
     let devices = view.read(Devices).map_err(internal)?;
     let stores = view.read(Stores).map_err(internal)?;
@@ -3663,9 +3669,17 @@ fn rule_effect(
         silent: HashSet::new(),
         stores,
     };
+    let last_heard = view.read(LastHeard).map_err(internal)?;
+    // As this Device's Mover releases (`let_go::as_recorded`).
+    let doubted = lost_stores(library.home(), this, &snapshot.stores, &devices);
+    let silent = heard_of.silent_vaults(this, &last_heard, &snapshot.stores);
     let mut let_go = Vec::new();
     for &device in &devices {
         snapshot.device = device;
+        (snapshot.doubted, snapshot.silent) = match device == this {
+            true => (doubted.clone(), silent.clone()),
+            false => Default::default(),
+        };
         snapshot.rule = before;
         let anyway: HashSet<VersionId> = released(&snapshot).into_iter().collect();
         snapshot.rule = Some(rule);

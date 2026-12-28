@@ -12,10 +12,10 @@
 //! - those in this Vault that do not read whole from a pack found damaged,
 //!   and are not recorded lost yet (ADR 0029);
 //! - those another Device's Vault keeps only as a last resort, when nothing it
-//!   did for half of `let_go::hold` is known here, or while this Device, having
-//!   joined or been recovered, still catches up ([`HeardOf`]): it may have
-//!   released them, and may hold them no longer by the time it hears of the
-//!   step (#406).
+//!   did for half of `let_go::hold` is known here, while changes of its are
+//!   held back here, or while this Device, having joined or been recovered,
+//!   still catches up ([`HeardOf`]): it may have released them, and may hold
+//!   them no longer by the time it hears of the step (#406).
 //!
 //! What is damaged is read before the write that records the step, as others
 //! wait for the Catalog then. More may be found damaged in between. A Version
@@ -188,12 +188,16 @@ pub(crate) struct HeardOf {
     /// recovered, it may hold the Library as it was some time ago: none waited
     /// for it to hear of a release from before it was approved.
     pub behind: bool,
+    /// The Devices some of whose changes are held back here, which a sync that
+    /// ends level does not tell of (`Health::lacks_changes_of`).
+    pub held_back: BTreeSet<DeviceId>,
 }
 
 impl HeardOf {
     /// The other Devices of which nothing is known since `since_ms`, neither a
     /// sync that ended level nor a change it made, `last_heard` being when the
-    /// Catalog last heard of each; all of them while `behind`. What one released
+    /// Catalog last heard of each; those with changes held back here, whenever
+    /// they were heard of; and all of them while `behind`. What one released
     /// before is known here, as its changes come in order, also to a Device
     /// catching up after long; so what it released since it holds whole for as
     /// long again at least.
@@ -205,7 +209,11 @@ impl HeardOf {
         let heard = |device, heard| self.synced.get(device).max(Some(heard));
         (last_heard.iter())
             .filter(|(device, _)| **device != this)
-            .filter(|(device, at)| self.behind || heard(device, at) < Some(&self.since_ms))
+            .filter(|(device, at)| {
+                self.behind
+                    || self.held_back.contains(device)
+                    || heard(device, at) < Some(&self.since_ms)
+            })
             .map(|(device, _)| *device)
             .collect()
     }
