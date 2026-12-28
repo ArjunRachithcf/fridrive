@@ -2830,3 +2830,72 @@ async fn with_no_folder_left_no_watcher_is_missed() {
         assert_eq!(inotify_watches(agent.child.id()), 0);
     }
 }
+
+/// Another disk in the place of a watched folder and one in it, of which only
+/// the inner one was accepted: that one is watched, and what is wrong in it
+/// said, though the outer one goes on being missing and looked for.
+#[tokio::test]
+async fn a_folder_accepted_in_a_missing_one_is_watched() {
+    let (_root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    let other = outer.with_file_name("other");
+    let locked = inner.join("locked");
+    for dir in [&other, &locked] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let agent = started_with_library(&home).await;
+    for dir in [&outer, &inner, &other] {
+        agent.client().await.add(dir).await.unwrap();
+    }
+    drop(agent);
+    on_another_disk(&home, &outer);
+    on_another_disk(&home, &inner);
+    chmod(&locked, 0o000);
+    let agent = start(&home).await;
+    let missing = async || {
+        let list = watched(&agent).await.into_iter();
+        list.filter(|w| w.3).map(|w| w.0).collect::<Vec<_>>()
+    };
+    assert_eq!(missing().await, [outer.clone(), inner.clone()]);
+    let kept_out = agent.client().await.add(&inner).await.is_err();
+    // SAFETY: it only says who runs this.
+    assert!(kept_out || unsafe { libc::geteuid() } == 0);
+
+    // Another that is found again only by the look for those missing.
+    std::fs::remove_dir(&other).unwrap();
+    agent
+        .wait_until(|s| s.problems.iter().any(|p| p.contains("/other is missing")))
+        .await;
+    std::fs::create_dir(&other).unwrap();
+    agent
+        .wait_until(|s| !s.problems.iter().any(|p| p.contains("/other is missing")))
+        .await;
+    settle(&agent, &other, "a.txt").await;
+    settle(&agent, &inner, "a.txt").await;
+    assert_eq!(missing().await, [outer.clone()]);
+    if kept_out {
+        let problems = agent.status().await.problems.join("\n");
+        assert!(problems.contains("cannot list"), "{problems}");
+    }
+    chmod(&locked, 0o755);
+}
+
+/// One stream watches every folder on the Mac, and is made anew without the one
+/// un-watched: what it may not tell of is found by a look at the others. Here
+/// that is an edit through another name of the file, outside.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_folders_left_are_looked_at_once_one_is_no_longer_watched() {
+    let (_root, home, folder) = dirs();
+    let other = folder.with_file_name("other");
+    let outside = folder.with_file_name("outside.txt");
+    std::fs::create_dir(&other).unwrap();
+    write(folder.join("a.txt"), "a");
+    std::fs::hard_link(folder.join("a.txt"), &outside).unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    agent.client().await.add(&other).await.unwrap();
+    std::fs::write(&outside, "a, edited outside").unwrap();
+    unwatch(&agent, &other).await;
+    wait_for_edit(&agent, &folder.join("a.txt"), 2).await;
+}

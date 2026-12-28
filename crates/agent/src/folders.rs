@@ -442,6 +442,7 @@ impl Folders {
             settling: BTreeMap::new(),
             released: BTreeSet::new(),
             after_a_gap: false,
+            look_at_all: false,
             runtime: tokio::runtime::Handle::current(),
         };
         // Before the thread starts, so `added` lists every saved folder by
@@ -1135,6 +1136,9 @@ struct Source {
     /// Whether the changes being looked at may have happened unwatched:
     /// while the Agent was stopped, or when the watcher lost events.
     after_a_gap: bool,
+    /// Whether every watched folder is looked at next, as the one stream that
+    /// watches them all was made anew (`unwatch`).
+    look_at_all: bool,
     runtime: tokio::runtime::Handle,
 }
 
@@ -1191,6 +1195,10 @@ impl Source {
         let mut changed = BTreeSet::new();
         let mut since = Instant::now();
         loop {
+            if std::mem::take(&mut self.look_at_all) {
+                self.look_at_changes(&mut changed);
+                self.look_at_folders(self.folders.clone());
+            }
             self.look_at_settled();
             if !self.later.is_empty() {
                 if changed.is_empty() {
@@ -2102,7 +2110,7 @@ impl Source {
         // new one starts from the last event the old one gave, which not every
         // volume keeps the later ones of; so every folder left is looked at
         // once, which finds what changed in between.
-        let _ = self.events.send(Msg::Rescan);
+        self.look_at_all = true;
         // If that fails it is gone, and the next to be watched makes it again.
         if let Err(e) = watcher.unwatch(dir)
             && !matches!(e.kind, notify::ErrorKind::WatchNotFound)
@@ -2118,20 +2126,25 @@ impl Source {
     }
 
     /// Stops watching folders that are gone: the folder at `path` and every
-    /// folder below it.
+    /// folder below it, but for what is in one watched on its own that is
+    /// there, as when only that one was accepted on another disk.
     fn unwatch_below(&mut self, path: &Path) {
-        let below: Vec<PathBuf> = self
-            .watched
-            .range(path.to_owned()..)
+        let own: Vec<PathBuf> = (self.folders.iter())
+            .filter(|f| f.starts_with(path) && *f != path && self.present(f))
+            .cloned()
+            .collect();
+        let gone = |p: &Path| p.starts_with(path) && !own.iter().any(|f| p.starts_with(f));
+        let below: Vec<PathBuf> = (self.watched.range(path.to_owned()..))
             .take_while(|p| p.starts_with(path))
+            .filter(|p| gone(p))
             .cloned()
             .collect();
         for dir in below {
             self.unwatch(&dir);
         }
         self.forget_skipped(path);
-        lock(&self.problems).retain(|(p, _), _| !p.starts_with(path) || self.folders.contains(p));
-        self.retry.retain(|p, _| !p.starts_with(path));
+        lock(&self.problems).retain(|(p, _), _| !gone(p) || self.folders.contains(p));
+        self.retry.retain(|p, _| !gone(p));
     }
 
     fn record_file(&mut self, path: &Path, stat: Stat, renamed: bool) -> Result<Settled, String> {
