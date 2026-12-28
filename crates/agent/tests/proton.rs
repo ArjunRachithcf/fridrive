@@ -4659,14 +4659,16 @@ async fn held_versions_give_way_once_what_is_on_its_way_took_too_long() {
 /// in Proton Drive too.
 async fn holds_beside_two_stores(dirs: &Dirs, env: &[(&str, &str)]) -> HoldsForS {
     holds_for_s(dirs, env, &[3 * MB / 2], async |b| {
-        assert!(b.add_store(&dirs.disk, true).await.unwrap().is_some());
-        b.add_proton_store(FOLDER).await.unwrap();
+        // First: under the Rule of two B would let its Copy go for the disk's,
+        // and record it again once the Rule asks for three.
         let rule = Rule {
             min_copies: 3,
             media: 1,
             offsite: 1,
         };
         b.set_rule(rule).await.unwrap();
+        assert!(b.add_store(&dirs.disk, true).await.unwrap().is_some());
+        b.add_proton_store(FOLDER).await.unwrap();
     })
     .await
 }
