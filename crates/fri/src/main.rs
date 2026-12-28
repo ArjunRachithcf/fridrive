@@ -2469,9 +2469,8 @@ fn render(status: &Status) -> String {
         out.push_str(&format!("  {problem}\n"));
     }
     // An Agent from before `problems_total` lists them all.
-    let more = (status.problems_total as usize)
-        .max(problems.len())
-        .saturating_sub(SHOWN);
+    let all = (status.problems_total as usize).max(problems.len());
+    let more = all - problems.len().min(SHOWN);
     if more > 0 {
         out.push_str(&format!(
             "  and {more} more; `fri status --problems` lists them all\n"

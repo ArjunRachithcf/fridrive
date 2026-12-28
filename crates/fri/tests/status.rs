@@ -1359,6 +1359,23 @@ fn fri_status_shows_the_first_problems_and_problems_lists_every_one() {
     assert_eq!(out.status.code(), Some(2), "no such flag");
 }
 
+/// With very long paths the Agent lists fewer than `fri status` would show.
+#[test]
+fn fri_status_counts_the_problems_it_does_not_show_from_what_it_was_given() {
+    let home = tempfile::tempdir().unwrap();
+    let problem = |path| serde_json::json!({"kind": "cannot_list", "path": path, "what": path});
+    fake_agent(
+        home.path(),
+        serde_json::json!({
+            "health": "incomplete",
+            "why_incomplete": [problem("/w/a"), problem("/w/b")],
+            "problems_total": 60,
+        }),
+    );
+    let shown = text(fri(home.path(), &["status"]).stdout);
+    assert!(shown.contains("  /w/b\n  and 58 more;"), "{shown}");
+}
+
 /// An Agent from before `problems` lists them all in `status`.
 #[test]
 fn fri_status_problems_says_each_on_one_line_also_with_an_agent_before_the_call() {
