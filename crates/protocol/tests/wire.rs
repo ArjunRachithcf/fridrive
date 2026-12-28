@@ -673,8 +673,11 @@ fn the_watched_folders_and_an_un_watching_go_with_whole_paths() {
     let plain = json!({"folder": "/a", "files": 2});
     let read: Unwatched = serde_json::from_value(plain.clone()).unwrap();
     assert_eq!((&read.within, read.inner.len()), (&None, 0));
+    assert!(!read.missing);
     assert_eq!(serde_json::to_value(&read).unwrap(), plain);
-    let nested = json!({"folder": "/a/b", "files": 2, "within": "/a", "inner": ["/a/b/c"]});
+    let nested = json!({
+        "folder": "/a/b", "files": 2, "missing": true, "within": "/a", "inner": ["/a/b/c"],
+    });
     let read: Unwatched = serde_json::from_value(nested.clone()).unwrap();
     assert_eq!(serde_json::to_value(&read).unwrap(), nested);
     assert_eq!(

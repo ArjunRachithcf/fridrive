@@ -95,12 +95,16 @@
 //! that everything the Library has of it stays: nothing is recorded in the
 //! Catalog, and the rows in `seen` stay, so its Files are still at home here
 //! and `fri add` of it later reads only what changed. In the very write that
-//! takes the folder out of `folders`, each File below it that no other watched
-//! folder holds is marked `unrecorded`, as in a skipped folder: one deleted
-//! while nothing was watched does not go to the Trash once the folder, or one
-//! it is in, is added. Those of a folder that is missing are marked too when a
-//! watched folder it is in goes on with them, which would take them for
-//! deleted. A file moved from there to a watched folder is that File, moved.
+//! takes the folder out of `folders`, each File at or below it that no other
+//! watched folder holds is marked `unrecorded`, as in a skipped folder: one
+//! deleted while nothing was watched does not go to the Trash once the folder,
+//! or one it is in, is added. A file moved from there to a watched folder is
+//! that File, moved.
+//!
+//! A watched folder it is in goes on with its Files. If the folder was missing,
+//! or was not looked at since, that one would take those not there for deleted,
+//! and hear of no change to the others: they are marked too, and the folder is
+//! looked at next, which takes the mark from each File found.
 //!
 //! # The Trash and restoring
 //!
@@ -1273,7 +1277,9 @@ impl Source {
                     let _ = reply.send(added);
                 }
                 Ok(Msg::Remove(folder, reply)) => {
-                    // What changed while it was watched is recorded.
+                    // What is known to have changed, here and elsewhere, is
+                    // looked at first; a file in it still being written is not
+                    // waited for.
                     self.look_at_changes(&mut changed);
                     let _ = reply.send(self.remove(&folder));
                 }
@@ -1410,7 +1416,7 @@ impl Source {
                 .because(Reason::NoSuchFolder)
                 .path(folder));
         };
-        let present = self.present(folder);
+        let looked_at = self.present(folder) && !self.missing.contains(folder);
         let folder = self.folders.remove(at);
         // What the watched folder it is in, if any, makes of it from now on.
         let excluded = match std::fs::symlink_metadata(&folder) {
@@ -1437,8 +1443,14 @@ impl Source {
                 [folder.as_os_str().as_bytes()],
             )
             .map_err(fail)?;
-            if within.is_none() || !present {
+            if within.is_none() || !looked_at {
                 self.mark_unrecorded_below(&folder, in_inner)?;
+                // A file may have taken the place of the folder.
+                tx.execute(
+                    "UPDATE seen SET unrecorded = 1 WHERE path = ?1",
+                    [folder.as_os_str().as_bytes()],
+                )
+                .map_err(fail)?;
             }
             tx.commit().map_err(fail)
         });
@@ -1476,6 +1488,9 @@ impl Source {
         self.retry.retain(|path, _| !over(path));
         if let Some(excluded) = excluded {
             self.skip(excluded);
+        }
+        if within.is_some() && !looked_at {
+            self.later.insert(folder);
         }
         // With nothing to watch, no watcher is needed, nor missed.
         if self.folders.is_empty() {

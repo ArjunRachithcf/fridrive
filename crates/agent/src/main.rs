@@ -938,6 +938,7 @@ impl Agent {
             .filter(|f| !inner.iter().any(|inner| f.path.starts_with(inner)))
             .count() as u64;
         to_value(Unwatched {
+            missing: !folder.is_dir(),
             folder,
             files,
             within,

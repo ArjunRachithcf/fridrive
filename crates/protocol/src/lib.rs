@@ -2092,8 +2092,12 @@ pub struct Unwatched {
     pub folder: PathBuf,
     /// How many Files the Library holds in it, those in `inner` left out.
     pub files: u64,
+    /// Whether it is not there now.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing: bool,
     /// The watched folder it is in, whose Files these are still, so that
-    /// changes to them are recorded as before; `None` when they no longer are.
+    /// changes to them are recorded as before, or for one `missing` once it is
+    /// back; `None` when they no longer are.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
