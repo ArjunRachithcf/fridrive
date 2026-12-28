@@ -89,6 +89,19 @@
 //! go one after the other. A folder renamed meanwhile goes on being waited for.
 //! Each file is also looked for in a skipped folder just before it is read.
 //!
+//! # Un-watching
+//!
+//! A folder no longer watched (`Folders::remove`) is as one never added, but
+//! that everything the Library has of it stays: nothing is recorded in the
+//! Catalog, and the rows in `seen` stay, so its Files are still at home here
+//! and `fri add` of it later reads only what changed. In the very write that
+//! takes the folder out of `folders`, each File below it that no other watched
+//! folder holds is marked `unrecorded`, as in a skipped folder: one deleted
+//! while nothing was watched does not go to the Trash once the folder, or one
+//! it is in, is added. Those of a folder that is missing are marked too when a
+//! watched folder it is in goes on with them, which would take them for
+//! deleted. A file moved from there to a watched folder is that File, moved.
+//!
 //! # The Trash and restoring
 //!
 //! A File whose path is gone, and that no look found elsewhere, was deleted:
@@ -287,8 +300,10 @@ type Skipped = Arc<Mutex<BTreeMap<PathBuf, SkippedKind>>>;
 
 type Problems = Arc<Mutex<BTreeMap<(PathBuf, Problem), String>>>;
 
-/// Every folder added to be watched.
-type Added = Arc<Mutex<Vec<PathBuf>>>;
+/// Every folder added to be watched, each with how many adds of it still wait
+/// for the thread: one un-watched before those stays here, as they watch it
+/// again.
+type Added = Arc<Mutex<BTreeMap<PathBuf, usize>>>;
 
 /// A handle to the folder Source's thread.
 #[derive(Clone)]
@@ -314,6 +329,7 @@ enum Msg {
     /// The watcher lost events; look at every watched folder again.
     Rescan,
     Add(PathBuf, oneshot::Sender<Result<(), String>>),
+    Remove(PathBuf, oneshot::Sender<Result<Option<PathBuf>, RpcError>>),
     Restore {
         path: PathBuf,
         pick: Pick,
@@ -383,7 +399,7 @@ impl Folders {
         let (tx, rx) = mpsc::channel();
         let problems = Arc::new(Mutex::new(BTreeMap::new()));
         let skipped = Skipped::default();
-        let added = Arc::new(Mutex::new(Vec::new()));
+        let added = Added::default();
         let source = Source {
             home,
             catalog,
@@ -418,7 +434,7 @@ impl Folders {
             if let Some(volume) = volume {
                 source.folder_volumes.insert(folder.clone(), volume);
             }
-            lock(&source.added).push(folder.clone());
+            lock(&source.added).insert(folder.clone(), 0);
             source.folders.push(folder);
         }
         // Only an Agent with folders to watch takes an inotify instance,
@@ -446,12 +462,7 @@ impl Folders {
     /// which are recorded once they stop. Adding a folder again scans it
     /// again.
     pub fn add(&self, folder: PathBuf) -> impl Future<Output = Result<(), String>> + Send + use<> {
-        {
-            let mut added = lock(&self.added);
-            if !added.contains(&folder) {
-                added.push(folder.clone());
-            }
-        }
+        *lock(&self.added).entry(folder.clone()).or_default() += 1;
         let stopped = || "the folder watcher has stopped".to_string();
         let (reply, answer) = oneshot::channel();
         let sent = self.tx.send(Msg::Add(folder, reply));
@@ -459,6 +470,19 @@ impl Folders {
             sent.map_err(|_| stopped())?;
             answer.await.map_err(|_| stopped())?
         }
+    }
+
+    /// Stops watching `folder`, as it was added; refused if it was not. See
+    /// the module docs. The watched folder it is in, if that one goes on
+    /// recording what is in it.
+    pub async fn remove(&self, folder: PathBuf) -> Result<Option<PathBuf>, RpcError> {
+        let stopped = || {
+            RpcError::new(RpcError::INTERNAL, "the folder watcher has stopped")
+                .because(Reason::WatcherStopped)
+        };
+        let (reply, answer) = oneshot::channel();
+        (self.tx.send(Msg::Remove(folder, reply))).map_err(|_| stopped())?;
+        answer.await.map_err(|_| stopped())?
     }
 
     /// Brings back the Version of the File at `path` (absolute) that `pick`
@@ -546,9 +570,14 @@ impl Folders {
         let _ = self.tx.send(Msg::Stop);
     }
 
-    /// Every folder added to be watched, whether it is there or not.
+    /// Every folder added to be watched, whether it is there or not, by path.
     pub fn added(&self) -> Vec<PathBuf> {
-        lock(&self.added).clone()
+        lock(&self.added).keys().cloned().collect()
+    }
+
+    /// Whether `folder`, one of `added`, is missing, as `problems` says.
+    pub fn is_missing(&self, folder: &Path) -> bool {
+        lock(&self.problems).contains_key(&(folder.to_owned(), Problem::Missing))
     }
 
     /// How much is skipped (see the module docs), in `folder` or in every
@@ -902,6 +931,7 @@ fn being_written(stat: Stat) -> bool {
 /// with `<folder>/`, for the index on `path` to find.
 fn below(folder: &Path) -> [Vec<u8>; 2] {
     let folder = folder.as_os_str().as_bytes();
+    let folder = folder.strip_suffix(b"/").unwrap_or(folder); // `/` itself
     [[folder, b"/"].concat(), [folder, b"0"].concat()]
 }
 
@@ -1235,7 +1265,17 @@ impl Source {
                 }
                 Ok(Msg::Add(folder, reply)) => {
                     self.look_at_changes(&mut changed);
-                    let _ = reply.send(self.add(folder));
+                    let added = self.add(folder.clone());
+                    if let Some(waiting) = lock(&self.added).get_mut(&folder) {
+                        *waiting -= 1;
+                    }
+                    self.trim_added(&folder);
+                    let _ = reply.send(added);
+                }
+                Ok(Msg::Remove(folder, reply)) => {
+                    // What changed while it was watched is recorded.
+                    self.look_at_changes(&mut changed);
+                    let _ = reply.send(self.remove(&folder));
                 }
                 Ok(Msg::Restore {
                     path,
@@ -1281,18 +1321,17 @@ impl Source {
     fn add(&mut self, folder: PathBuf) -> Result<(), String> {
         // Adding a folder again accepts the volume it is on now.
         let volume = volume_of(&folder);
-        // Synced before `fri add` is answered, unlike what a look notes.
-        let synced = (self.index.execute_batch("PRAGMA synchronous = FULL")).and_then(|()| {
-            self.index.execute(
-                "INSERT INTO folders (path, volume) VALUES (?1, ?2)
+        let remember = |e| format!("cannot remember {}: {e}", folder.display());
+        self.synced(|index| {
+            index
+                .execute(
+                    "INSERT INTO folders (path, volume) VALUES (?1, ?2)
                      ON CONFLICT (path) DO UPDATE SET volume = excluded.volume",
-                params![folder.as_os_str().as_bytes(), volume],
-            )
-        });
-        let normal = self.index.execute_batch("PRAGMA synchronous = NORMAL");
-        synced
-            .and(normal)
-            .map_err(|e| format!("cannot remember {}: {e}", folder.display()))?;
+                    params![folder.as_os_str().as_bytes(), volume],
+                )
+                .map(drop)
+                .map_err(remember)
+        })?;
         match volume {
             Some(volume) => self.folder_volumes.insert(folder.clone(), volume),
             None => self.folder_volumes.remove(&folder),
@@ -1336,6 +1375,115 @@ impl Source {
                 1 + below.count()
             )),
         }
+    }
+
+    /// `write`, synced before the call it is for is answered, unlike what a
+    /// look notes.
+    fn synced(&self, write: impl FnOnce(&Connection) -> Result<(), String>) -> Result<(), String> {
+        let sync = |how: &str| {
+            let pragma = format!("PRAGMA synchronous = {how}");
+            (self.index.execute_batch(&pragma))
+                .map_err(|e| format!("cannot update folders.sqlite: {e}"))
+        };
+        let written = sync("FULL").and_then(|()| write(&self.index));
+        // Left as it is, every write is synced, which only takes longer.
+        if let Err(e) = sync("NORMAL") {
+            eprintln!("fridrive-agent: {e}");
+        }
+        written
+    }
+
+    /// Takes `folder` out of `added` once it is not watched, unless an add of
+    /// it still waits.
+    fn trim_added(&self, folder: &Path) {
+        let mut added = lock(&self.added);
+        if !self.folders.iter().any(|f| f == folder) && added.get(folder) == Some(&0) {
+            added.remove(folder);
+        }
+    }
+
+    /// See `Folders::remove`.
+    fn remove(&mut self, folder: &Path) -> Result<Option<PathBuf>, RpcError> {
+        let Some(at) = self.folders.iter().position(|f| f == folder) else {
+            let why = format!("{} is not a watched folder", folder.display());
+            return Err(RpcError::new(RpcError::NOT_FOUND, why)
+                .because(Reason::NoSuchFolder)
+                .path(folder));
+        };
+        let present = self.present(folder);
+        let folder = self.folders.remove(at);
+        // What the watched folder it is in, if any, makes of it from now on.
+        let excluded = match std::fs::symlink_metadata(&folder) {
+            Ok(meta) => self.excluded(&folder, Some(meta.file_type())),
+            Err(_) => self.excluded_above(&folder),
+        };
+        let within = match excluded {
+            None => self.watched_above(&folder).cloned(),
+            Some(_) => None,
+        };
+        let inner: Vec<PathBuf> = (self.folders.iter())
+            .filter(|f| f.starts_with(&folder))
+            .cloned()
+            .collect();
+        let in_inner = |path: &Path| inner.iter().any(|f| path.starts_with(f));
+
+        // In one write, so that no crash leaves a File that is not watched
+        // and could be taken for deleted.
+        let noted = self.synced(|index| {
+            let fail = |e: rusqlite::Error| format!("cannot update folders.sqlite: {e}");
+            let tx = index.unchecked_transaction().map_err(fail)?;
+            tx.execute(
+                "DELETE FROM folders WHERE path = ?1",
+                [folder.as_os_str().as_bytes()],
+            )
+            .map_err(fail)?;
+            if within.is_none() || !present {
+                self.mark_unrecorded_below(&folder, in_inner)?;
+            }
+            tx.commit().map_err(fail)
+        });
+        if let Err(why) = noted {
+            self.folders.push(folder);
+            return Err(RpcError::new(RpcError::INTERNAL, why).because(Reason::Internal));
+        }
+
+        self.folder_volumes.remove(&folder);
+        self.missing.remove(&folder);
+        self.trim_added(&folder);
+        let over = |path: &Path| within.is_none() && path.starts_with(&folder) && !in_inner(path);
+        let unwatched: Vec<PathBuf> = (self.watched.iter())
+            .filter(|dir| match FOLDER_BY_FOLDER {
+                true => over(dir),
+                false => **dir == folder,
+            })
+            .cloned()
+            .collect();
+        for dir in unwatched {
+            self.unwatch(&dir);
+        }
+        lock(&self.problems).retain(|(path, kind), _| {
+            // One said of it as a watched folder.
+            let its_own = *path == folder
+                && (*kind == Problem::Missing || (*kind == Problem::Watch && !FOLDER_BY_FOLDER));
+            !its_own && !over(path)
+        });
+        lock(&self.skipped).retain(|path, _| !over(path));
+        self.later.retain(|path| !over(path));
+        self.released.retain(|path| !over(path));
+        self.settling.retain(|path, _| !over(path));
+        self.new_keys.retain(|path, _| !over(path));
+        self.deferred.retain(|path, _| !over(path));
+        self.retry.retain(|path, _| !over(path));
+        if let Some(excluded) = excluded {
+            self.skip(excluded);
+        }
+        // With nothing to watch, no watcher is needed, nor missed.
+        if self.folders.is_empty() {
+            self.watcher = None;
+            self.watched.clear();
+            lock(&self.problems).remove(&(PathBuf::new(), Problem::Watch));
+        }
+        Ok(within)
     }
 
     fn saved_folders(&self) -> Result<Vec<(PathBuf, Option<Volume>)>, String> {
@@ -1610,13 +1758,20 @@ impl Source {
             .or_else(|| self.excluded_itself(path, kind))
     }
 
+    /// The watched folder `path` is in, or is: the innermost.
+    fn watched_above(&self, path: &Path) -> Option<&PathBuf> {
+        (self.folders.iter())
+            .filter(|f| path.starts_with(f))
+            .max_by_key(|f| f.as_os_str().len())
+    }
+
     /// Whether `path` is outside every watched folder, inside FriDrive's
     /// own storage, or in a folder that is skipped.
     fn excluded_above(&self, path: &Path) -> Option<Excluded> {
-        let root = (self.folders.iter())
-            .filter(|f| path.starts_with(f))
-            .max_by_key(|f| f.as_os_str().len());
-        let Some(root) = root.filter(|_| !path.starts_with(&self.home)) else {
+        let Some(root) = self
+            .watched_above(path)
+            .filter(|_| !path.starts_with(&self.home))
+        else {
             return Some(Excluded::Untold);
         };
         let mut above: Vec<&Path> = (path.ancestors().skip(1))
@@ -1886,6 +2041,37 @@ impl Source {
         }
     }
 
+    /// Stops watching the one folder `dir`.
+    fn unwatch(&mut self, dir: &Path) {
+        self.watched.remove(dir);
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        if FOLDER_BY_FOLDER {
+            let _ = watcher.unwatch(dir);
+            return;
+        }
+        // FSEvents is asked by the path `dir` resolves to: with a link in its
+        // place, that is another folder, which may be watched. What is still
+        // told of `dir` then is of no watched folder.
+        if std::fs::canonicalize(dir).is_ok_and(|real| real != dir) {
+            return;
+        }
+        // One stream watches every folder, and is made anew without `dir`. If
+        // that fails it is gone, and the next to be watched makes it again.
+        if let Err(e) = watcher.unwatch(dir)
+            && !matches!(e.kind, notify::ErrorKind::WatchNotFound)
+        {
+            eprintln!(
+                "fridrive-agent: cannot stop watching {}: {e}",
+                dir.display()
+            );
+            for folder in std::mem::take(&mut self.watched) {
+                self.watch(&folder, RecursiveMode::Recursive);
+            }
+        }
+    }
+
     /// Stops watching folders that are gone: the folder at `path` and every
     /// folder below it.
     fn unwatch_below(&mut self, path: &Path) {
@@ -1896,10 +2082,7 @@ impl Source {
             .cloned()
             .collect();
         for dir in below {
-            if let Some(watcher) = &mut self.watcher {
-                let _ = watcher.unwatch(&dir);
-            }
-            self.watched.remove(&dir);
+            self.unwatch(&dir);
         }
         self.forget_skipped(path);
         lock(&self.problems).retain(|(p, _), _| !p.starts_with(path) || self.folders.contains(p));
@@ -2872,20 +3055,14 @@ impl Source {
 
     /// The watched folder `path` is in, which must be there.
     fn root_of(&self, path: &Path) -> Result<PathBuf, RestoreError> {
-        let root = self
-            .folders
-            .iter()
-            .filter(|f| path.starts_with(f))
-            .max_by_key(|f| f.as_os_str().len())
-            .cloned()
-            .ok_or_else(|| {
-                refused(
-                    RpcError::NOT_FOUND,
-                    Reason::NotInWatchedFolder,
-                    path,
-                    format!("{} is not in a watched folder", path.display()),
-                )
-            })?;
+        let root = self.watched_above(path).cloned().ok_or_else(|| {
+            refused(
+                RpcError::NOT_FOUND,
+                Reason::NotInWatchedFolder,
+                path,
+                format!("{} is not in a watched folder", path.display()),
+            )
+        })?;
         if !self.present(&root) {
             return Err(refused(
                 RpcError::BUSY,

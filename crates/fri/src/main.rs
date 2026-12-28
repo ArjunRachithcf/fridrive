@@ -1213,6 +1213,7 @@ async fn add(folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
             folder,
             files,
             skipped,
+            ..
         }) => {
             let files = match files {
                 1 => "1 File".to_owned(),

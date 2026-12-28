@@ -3,11 +3,11 @@
 //! an Agent that sends no data read with none.
 
 use fridrive_protocol::{
-    Cost, CostOf, DeviceList, Event, Failing, FailingKind, FileList, FileVersions, Health,
-    HeldBack, Invite, JoinAsking, JoinState, LeftOutKind, Media, Need, Next, ProblemKind,
-    ProblemList, ProblemsPage, Reason, Recovered, RemoveStore, Restore, Restored, RpcError, Rule,
-    SetRule, ShortFile, Skipped, SkippedKind, Status, StopKind, StoreEntry, StoreRemoved,
-    SyncStatus, VersionsOf, Watched, method,
+    Cost, CostOf, DeviceList, Event, Failing, FailingKind, FileList, FileVersions, FolderList,
+    Health, HeldBack, Invite, JoinAsking, JoinState, LeftOutKind, Media, Need, Next, ProblemKind,
+    ProblemList, ProblemsPage, Reason, Recovered, RemoveFolder, RemoveStore, Restore, Restored,
+    RpcError, Rule, SetRule, ShortFile, Skipped, SkippedKind, Status, StopKind, StoreEntry,
+    StoreRemoved, SyncStatus, Unwatched, VersionsOf, Watched, method,
 };
 use serde_json::json;
 
@@ -638,4 +638,51 @@ fn what_is_skipped_reads_from_another_agent() {
             .unwrap();
     assert_eq!(page.entries[0].kind, SkippedKind::Other);
     assert_eq!(page.next, None);
+}
+
+#[test]
+fn the_watched_folders_and_an_un_watching_go_with_whole_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let list = json!({"folders": [
+        {"folder": "/a", "files": 2},
+        {"folder": "/b", "files": 0, "skipped": 3, "missing": true},
+    ]});
+    let read: FolderList = serde_json::from_value(list.clone()).unwrap();
+    assert_eq!(
+        (read.folders[0].skipped, read.folders[0].missing),
+        (0, false)
+    );
+    assert_eq!(
+        (read.folders[1].skipped, read.folders[1].missing),
+        (3, true)
+    );
+    assert_eq!(serde_json::to_value(&read).unwrap(), list);
+
+    // One whose name is no text, as on Linux, is named by its bytes.
+    let folder = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/caf\xe9"));
+    let sent = serde_json::to_value(RemoveFolder {
+        folder: folder.clone(),
+    })
+    .unwrap();
+    assert_eq!(sent["folder"]["bytes"], "L2NhZuk=");
+    assert_eq!(
+        serde_json::from_value::<RemoveFolder>(sent).unwrap().folder,
+        folder
+    );
+
+    let plain = json!({"folder": "/a", "files": 2});
+    let read: Unwatched = serde_json::from_value(plain.clone()).unwrap();
+    assert_eq!((&read.within, read.inner.len()), (&None, 0));
+    assert_eq!(serde_json::to_value(&read).unwrap(), plain);
+    let nested = json!({"folder": "/a/b", "files": 2, "within": "/a", "inner": ["/a/b/c"]});
+    let read: Unwatched = serde_json::from_value(nested.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap(), nested);
+    assert_eq!(
+        (method::FOLDERS, method::REMOVE_FOLDER),
+        ("folders", "remove_folder")
+    );
+    assert_eq!(
+        serde_json::to_value(Reason::NoSuchFolder).unwrap(),
+        "no_such_folder"
+    );
 }

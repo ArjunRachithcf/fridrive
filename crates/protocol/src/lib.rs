@@ -284,6 +284,11 @@ pub mod method {
     pub const INIT: &str = "init";
     pub const CONFIRM_PHRASE: &str = "confirm_phrase";
     pub const ADD: &str = "add";
+    /// Every watched folder, by path (`FolderList`).
+    pub const FOLDERS: &str = "folders";
+    /// Stops watching a folder, taking nothing out of the Library
+    /// (`RemoveFolder`, `Unwatched`).
+    pub const REMOVE_FOLDER: &str = "remove_folder";
     /// A File's Version history, oldest first; paged (`VersionsOf`).
     pub const VERSIONS: &str = "versions";
     pub const RESTORE: &str = "restore";
@@ -468,9 +473,9 @@ pub enum Event {
 }
 
 /// Parameters of `start`: a long call, by its method and parameters as
-/// it would be made itself. Only `add`, `get`, `recover`,
-/// `add_proton_store`, `proton_sign_in` and `join_finish` are started this
-/// way.
+/// it would be made itself. Only `add`, `remove_folder`, `restore`, `get`,
+/// `recover`, `add_proton_store`, `proton_sign_in`, `join`, `join_finish` and
+/// `approve` are started this way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Start {
     pub method: String,
@@ -2045,7 +2050,8 @@ pub struct Add {
 
 /// Result of the `add` call: the folder now watched, as the Agent resolved
 /// it, and how many Files in it the Library holds once it is scanned; a
-/// file still being written is counted once it is recorded.
+/// file still being written is counted once it is recorded. `folders` lists
+/// each watched folder as one, with the Files the Library holds now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Watched {
     #[serde(with = "wire_path")]
@@ -2054,6 +2060,53 @@ pub struct Watched {
     /// How many entries `skipped` lists for this folder.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped: u64,
+    /// Whether it is gone, or another disk is in its place
+    /// (`ProblemKind::FolderMissing`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing: bool,
+}
+
+/// Result of the `folders` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderList {
+    /// By path. A folder inside another one is counted in both.
+    pub folders: Vec<Watched>,
+}
+
+/// Parameters of the `remove_folder` call: a watched folder, by the path
+/// `folders` gives it, whether it is there or not; any other is refused
+/// (`NOT_FOUND`, `no_such_folder`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveFolder {
+    #[serde(with = "wire_path")]
+    pub folder: PathBuf,
+}
+
+/// Result of the `remove_folder` call: the folder no longer watched. Its
+/// Files stay in the Library, with every Version and Copy; none goes to the
+/// Trash, whatever becomes of the folder, unless a folder in `within` or
+/// `inner` holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unwatched {
+    #[serde(with = "wire_path")]
+    pub folder: PathBuf,
+    /// How many Files the Library holds in it, those in `inner` left out.
+    pub files: u64,
+    /// The watched folder it is in, whose Files these are still, so that
+    /// changes to them are recorded as before; `None` when they no longer are.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire_path::option"
+    )]
+    pub within: Option<PathBuf>,
+    /// The folders in it that are watched on their own, and still are.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "wire_path::vec"
+    )]
+    pub inner: Vec<PathBuf>,
 }
 
 /// Parameters of the `activity` call.
@@ -3139,6 +3192,8 @@ pub enum Reason {
     OverlapsStore,
     /// It overlaps a watched folder, as `path`.
     OverlapsWatchedFolder,
+    /// `path` is not a watched folder (`remove_folder`; `NOT_FOUND`).
+    NoSuchFolder,
     /// On the same disk as this Device's Vault, its system or another of
     /// its Stores; asking for a Store on the same disk adds it anyway.
     SameDisk,
@@ -3968,6 +4023,24 @@ impl Client {
         };
         self.operation(
             method::ADD,
+            serde_json::to_value(params).expect("serialises"),
+        )
+        .await
+    }
+
+    /// Every watched folder, by path.
+    pub async fn folders(&mut self) -> Result<FolderList, ClientError> {
+        self.call(method::FOLDERS, Value::Null).await
+    }
+
+    /// Stops watching `folder`. An operation, as it waits for a scan that
+    /// runs, such as that of the very folder.
+    pub async fn remove_folder(&mut self, folder: &Path) -> Result<Unwatched, ClientError> {
+        let params = RemoveFolder {
+            folder: folder.to_owned(),
+        };
+        self.operation(
+            method::REMOVE_FOLDER,
             serde_json::to_value(params).expect("serialises"),
         )
         .await
