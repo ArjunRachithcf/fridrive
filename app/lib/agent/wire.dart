@@ -123,6 +123,7 @@ enum Reason {
   ownStorage,
   overlapsStore,
   overlapsWatchedFolder,
+  noSuchFolder,
   sameDisk,
   retiredStore,
   storeOfAnotherDevice,

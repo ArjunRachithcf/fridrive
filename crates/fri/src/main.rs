@@ -16,7 +16,7 @@ use fridrive_protocol::{
     Media, Need, Next, OldChunkWait, PROTOCOL_VERSION, PhraseWord, Pinned, PinnedWhy, Problem,
     ProblemKind, REMOVAL_START, Reason, Refuse, Restored, Review, RpcError, Rule, SamePathAnswer,
     SetRule, ShortFile, SkippedEntry, SkippedKind, Status, Stop, StopKind, StoreAdded, StoreEntry,
-    StoreStatus, Unmeetable, Unreached, Watched, home, proton_cli, socket_path,
+    StoreStatus, Unmeetable, Unreached, Unwatched, Watched, home, proton_cli, socket_path,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
@@ -89,6 +89,15 @@ commands:
                  tool marked with a CACHEDIR.TAG), files programs
                  write while they work (as `.tmp`, `.part` and `~` files)
                  and symbolic links
+  folders        list every watched folder: how many Files the Library
+                 holds in it, how many items in it are not recorded, and
+                 whether it is missing
+  unwatch <folder>
+                 stop watching a folder, also one that is missing, by the
+                 path `folders` shows. Its Files stay in the Library with
+                 every Version and Copy, whatever becomes of the folder;
+                 changes in it are no longer recorded, until `add` watches
+                 it again
   skipped [<folder>]
                  list what is not recorded in the watched folders, or in
                  one of them, and why
@@ -261,6 +270,8 @@ fn main() {
             runtime.block_on(recover(folders, proton))
         }
         Some("add") if args.len() == 2 => runtime.block_on(add(&paths[1])),
+        Some("folders") if args.len() == 1 => runtime.block_on(folders()),
+        Some("unwatch") if args.len() == 2 => runtime.block_on(unwatch(&paths[1])),
         Some("skipped") if args.len() <= 2 => {
             runtime.block_on(skipped(paths.get(1).map(PathBuf::as_path)))
         }
@@ -361,6 +372,7 @@ fn render_error(e: &RpcError) -> String {
         (None, Reason::SameDisk, Some(path)) => {
             format!(": `fri store add --same-disk {}`", path.display())
         }
+        (None, Reason::NoSuchFolder, _) => "; `fri folders` lists them".into(),
         (None, Reason::TakeoverUnreadable, _) => "; `fri status` says what to do".into(),
         (None, _, _) if e.code == RpcError::NO_LIBRARY && !named => "; run `fri init` first".into(),
         (None, _, _) => String::new(),
@@ -1213,12 +1225,9 @@ async fn add(folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
             folder,
             files,
             skipped,
+            ..
         }) => {
-            let files = match files {
-                1 => "1 File".to_owned(),
-                n => format!("{n} Files"),
-            };
-            println!("Watching {}: {files}.", folder.display());
+            println!("Watching {}: {}.", folder.display(), n_files(files));
             match skipped {
                 0 => {}
                 1 => println!(
@@ -1235,6 +1244,84 @@ async fn add(folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
         None => println!("Watching {}", folder.display()),
     }
     Ok(())
+}
+
+fn n_files(n: u64) -> String {
+    match n {
+        1 => "1 File".to_owned(),
+        n => format!("{n} Files"),
+    }
+}
+
+async fn folders() -> Result<(), Box<dyn std::error::Error>> {
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    let folders = agent.folders().await?.folders;
+    if folders.is_empty() {
+        println!("No folder is watched yet; `fri add <folder>` watches one.");
+    }
+    for Watched {
+        folder,
+        files,
+        skipped,
+        missing,
+    } in folders
+    {
+        let skipped = match skipped {
+            0 => String::new(),
+            n => format!(", {n} skipped"),
+        };
+        let missing = if missing { " (missing)" } else { "" };
+        println!("{}: {}{skipped}{missing}", folder.display(), n_files(files));
+    }
+    Ok(())
+}
+
+async fn unwatch(folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Links are followed by the Agent, which knows a watched folder by its
+    // path though a link took its place.
+    let folder = std::path::absolute(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let mut agent = Client::connect(&socket_path(&home()?)).await?;
+    print!("{}", render_unwatched(&agent.remove_folder(&folder).await?));
+    Ok(())
+}
+
+/// What `fri unwatch` says of a folder no longer watched.
+fn render_unwatched(unwatched: &Unwatched) -> String {
+    let folder = unwatched.folder.display();
+    let files = n_files(unwatched.files);
+    let (stay, their, them) = match unwatched.files {
+        1 => ("stays", "its", "it"),
+        _ => ("stay", "their", "them"),
+    };
+    let mut out = match &unwatched.within {
+        None => format!(
+            "No longer watching {folder}. Its {files} {stay} in the Library with {their} \
+             Versions and Copies; changes to {them} are no longer recorded. \
+             `fri add {folder}` watches it again.\n"
+        ),
+        Some(within) if unwatched.within_missing => format!(
+            "No longer watching {folder} on its own. Its {files} {stay} in the Library with \
+             {their} Versions and Copies. It is in {}, which is missing: nothing there is \
+             recorded until that is back.\n",
+            within.display()
+        ),
+        Some(within) if unwatched.missing => format!(
+            "No longer watching {folder} on its own. It is missing, or another disk is there; \
+             its {files} {stay} in the Library with {their} Versions and Copies. It is in {}, \
+             which is still watched, so what is there now is recorded. If its own disk comes \
+             back, `fri add {folder}` has it looked at.\n",
+            within.display()
+        ),
+        Some(within) => format!(
+            "No longer watching {folder} on its own. It is in {}, which is still watched, so \
+             changes to its {files} are still recorded.\n",
+            within.display()
+        ),
+    };
+    for inner in &unwatched.inner {
+        out.push_str(&format!("Still watching {} in it.\n", inner.display()));
+    }
+    out
 }
 
 async fn skipped(folder: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {

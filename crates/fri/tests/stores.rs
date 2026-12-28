@@ -85,6 +85,112 @@ fn fri_add_says_how_many_files_the_folder_holds() {
     );
 }
 
+/// `fri folders` lists what is watched, and `fri unwatch` says what becomes
+/// of the Files of a folder no longer watched.
+#[test]
+fn fri_folders_lists_the_watched_folders_and_fri_unwatch_takes_one_out() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (home, one, two) = (root.join("home"), root.join("one"), root.join("two"));
+    let inner = two.join("inner");
+    std::fs::create_dir(&one).unwrap();
+    std::fs::create_dir_all(&inner).unwrap();
+    for file in [
+        one.join("a"),
+        one.join("b~"),
+        two.join("a"),
+        two.join("b"),
+        inner.join("c"),
+    ] {
+        std::fs::write(file, b"x").unwrap();
+    }
+    let _agent = start(&home);
+    assert!(common::init(&home).status.success());
+    let said = |args: &[&str]| {
+        let out = fri(&home, args);
+        assert!(out.status.success(), "{}", text(out.stderr));
+        text(out.stdout)
+    };
+    assert_eq!(
+        said(&["folders"]),
+        "No folder is watched yet; `fri add <folder>` watches one.\n"
+    );
+    let [one_, two_, inner_] = [&one, &two, &inner].map(|folder| folder.to_str().unwrap());
+    for folder in [one_, two_, inner_] {
+        said(&["add", folder]);
+    }
+    assert_eq!(
+        said(&["folders"]),
+        format!("{one_}: 1 File, 1 skipped\n{two_}: 3 Files\n{inner_}: 1 File\n")
+    );
+
+    assert_eq!(
+        said(&["unwatch", inner_]),
+        format!(
+            "No longer watching {inner_} on its own. It is in {two_}, which is still watched, so \
+             changes to its 1 File are still recorded.\n"
+        )
+    );
+    said(&["add", inner_]);
+    let away = root.join("away");
+    std::fs::rename(&inner, &away).unwrap();
+    assert_eq!(
+        said(&["unwatch", inner_]),
+        format!(
+            "No longer watching {inner_} on its own. It is missing, or another disk is there; \
+             its 1 File stays in the Library with its Versions and Copies. It is in {two_}, \
+             which is still watched, so what is there now is recorded. If its own disk comes \
+             back, `fri add {inner_}` has it looked at.\n"
+        )
+    );
+    std::fs::rename(&away, &inner).unwrap();
+    said(&["add", inner_]);
+    std::fs::rename(&two, &away).unwrap();
+    assert_eq!(
+        said(&["unwatch", inner_]),
+        format!(
+            "No longer watching {inner_} on its own. Its 1 File stays in the Library with its \
+             Versions and Copies. It is in {two_}, which is missing: nothing there is recorded \
+             until that is back.\n"
+        )
+    );
+    std::fs::rename(&away, &two).unwrap();
+    said(&["add", inner_]);
+    assert_eq!(
+        said(&["unwatch", two_]),
+        format!(
+            "No longer watching {two_}. Its 2 Files stay in the Library with their Versions and \
+             Copies; changes to them are no longer recorded. `fri add {two_}` watches it again.\n\
+             Still watching {inner_} in it.\n"
+        )
+    );
+    let out = fri(&home, &["unwatch", two_]);
+    assert!(!out.status.success());
+    assert_eq!(
+        text(out.stderr),
+        format!("fri: {two_} is not a watched folder; `fri folders` lists them (code -32003)\n")
+    );
+
+    // One that is gone, by the path `fri folders` shows.
+    std::fs::remove_dir_all(&one).unwrap();
+    let gone = format!("{one_}: 1 File (missing)\n{inner_}: 1 File\n");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while said(&["folders"]) != gone {
+        assert!(Instant::now() < deadline, "{}", said(&["folders"]));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        said(&["unwatch", one_]),
+        format!(
+            "No longer watching {one_}. Its 1 File stays in the Library with its Versions and \
+             Copies; changes to it are no longer recorded. `fri add {one_}` watches it again.\n"
+        )
+    );
+    assert_eq!(said(&["folders"]), format!("{inner_}: 1 File\n"));
+    assert!(said(&["files"]).contains(one.join("a").to_str().unwrap()));
+    assert_eq!(said(&["trash"]), "The Trash is empty.\n");
+}
+
 /// A Store refused as on the same disk is worded with the command that
 /// adds it anyway, from the error's reason (ADR 0026).
 #[test]

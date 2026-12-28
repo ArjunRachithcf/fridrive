@@ -14,15 +14,16 @@ use fridrive_protocol::{
     Activity, ActivitySince, Add, AddProtonStore, AddStore, Alert, AlertData, AlertKind, AlertList,
     AnswerQuestion, Answered, Approve, Approved, ConfirmPhrase, Cost, CostOf, DAYS_MOST,
     DeviceEntry, DeviceList, DeviceRemoved, Done, FailingKind, FileEntry, FileList, FileVersions,
-    GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Join, JoinAsking, JoinCode,
-    LetGo, Line, ListFiles, MAX_LINE, Media, Need, Newest, Next, OldChunkWait, PAGE_MOST,
+    FolderList, GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Join, JoinAsking,
+    JoinCode, LetGo, Line, ListFiles, MAX_LINE, Media, Need, Newest, Next, OldChunkWait, PAGE_MOST,
     PROBLEMS_LISTED, PROTOCOL_VERSION, Problem, ProblemKind, ProblemList, ProblemsPage,
     ProtocolRange, Pushed, REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice,
-    RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule, RuleEffect,
-    RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles,
+    RemoveFolder, RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule,
+    RuleEffect, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles,
     ShortFilesPage, Skipped, SkippedPage, Space, Status, Step, Stop, StopKind, StoreAdded,
     StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable,
-    VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
+    Unwatched, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line,
+    socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -163,6 +164,8 @@ impl Agent {
             method::INIT => self.init().await,
             method::CONFIRM_PHRASE => self.confirm_phrase(params).await,
             method::ADD => self.add(params, op).await,
+            method::FOLDERS => self.watched_folders().await,
+            method::REMOVE_FOLDER => self.remove_folder(params).await,
             method::SKIPPED => self.skipped(params).await,
             method::VERSIONS => self.versions(params).await,
             method::RESTORE => self.restore(params).await,
@@ -896,15 +899,53 @@ impl Agent {
         adding.await.map_err(internal)?;
         let library = self.library.lock().await;
         let library = library.as_ref().ok_or_else(no_library)?;
+        let files = library.catalog.read(fridrive_catalog::Files);
+        to_value(watched(&library.folders, &files.map_err(internal)?, folder))
+    }
+
+    /// Every watched folder, by path.
+    async fn watched_folders(&self) -> Result<Value, RpcError> {
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let files = (library.catalog.read(fridrive_catalog::Files)).map_err(internal)?;
+        let folders = library.folders.added().into_iter();
+        to_value(FolderList {
+            folders: folders
+                .map(|folder| watched(&library.folders, &files, folder))
+                .collect(),
+        })
+    }
+
+    /// Stops watching a folder. What the Library has of it stays as it is.
+    async fn remove_folder(&self, params: Value) -> Result<Value, RpcError> {
+        let RemoveFolder { folder } = parse(params)?;
+        let folders = self.folders().await?;
+        // By the path it is listed at first: a link there now, or in one of
+        // the folders it is in, leads elsewhere, maybe to another watched one.
+        let folder = match folders.added().into_iter().find(|f| *f == folder) {
+            Some(folder) => folder,
+            None => resolved(&folder)?,
+        };
+        // The Library is not held while a scan is waited for.
+        let removed = folders.remove(folder.clone()).await?;
+        let inner: Vec<PathBuf> = (folders.added().into_iter())
+            .filter(|f| f.starts_with(&folder) && *f != folder)
+            .collect();
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
         let files = (library.catalog.read(fridrive_catalog::Files))
             .map_err(internal)?
             .iter()
             .filter(|f| f.path.starts_with(&folder))
+            .filter(|f| !inner.iter().any(|inner| f.path.starts_with(inner)))
             .count() as u64;
-        to_value(Watched {
-            skipped: library.folders.skipped_count(Some(&folder)),
+        to_value(Unwatched {
             folder,
             files,
+            missing: removed.missing,
+            within: removed.within,
+            within_missing: removed.within_missing,
+            inner,
         })
     }
 
@@ -2875,6 +2916,17 @@ fn mark(said: &impl serde::Serialize) -> Result<String, RpcError> {
     Ok(blake3::hash(&said).to_string())
 }
 
+/// The watched folder `folder`, with how many of `files`, all the Library's,
+/// are in it.
+fn watched(folders: &Folders, files: &[fridrive_catalog::Listed], folder: PathBuf) -> Watched {
+    Watched {
+        files: files.iter().filter(|f| f.path.starts_with(&folder)).count() as u64,
+        skipped: folders.skipped_count(Some(&folder)),
+        missing: folders.is_missing(&folder),
+        folder,
+    }
+}
+
 /// Where `file`, of which the Catalog holds `record`, is on this Device's
 /// disk, if a watched folder holds it (`FileVersions::on_disk`).
 fn on_disk(
@@ -2899,7 +2951,11 @@ fn on_disk(
         true => record.path.clone(),
         false => folders.path_of(file).map_err(internal)?,
     };
-    Ok(path.filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())))
+    // One in a folder no longer watched is still noted where it was.
+    Ok(path.filter(|p| {
+        folders.added().iter().any(|folder| p.starts_with(folder))
+            && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+    }))
 }
 
 /// Why `place`, which held a Store this Library retired, is not a Store
@@ -4621,8 +4677,8 @@ async fn wait_for_test(var: &str) {
 }
 
 /// The calls `start` runs as operations (ADR 0026), and whether each can
-/// stop: a folder added is watched from the moment it is asked, and a
-/// restore, a join or an approval goes on once asked.
+/// stop: a folder added is watched from the moment it is asked, and an
+/// un-watching, a restore, a join or an approval goes on once asked.
 fn operation(method: &str) -> Option<bool> {
     match method {
         method::GET
@@ -4630,7 +4686,9 @@ fn operation(method: &str) -> Option<bool> {
         | method::ADD_PROTON_STORE
         | method::PROTON_SIGN_IN
         | method::JOIN_FINISH => Some(true),
-        method::ADD | method::RESTORE | method::JOIN | method::APPROVE => Some(false),
+        method::ADD | method::REMOVE_FOLDER | method::RESTORE | method::JOIN | method::APPROVE => {
+            Some(false)
+        }
         _ => None,
     }
 }

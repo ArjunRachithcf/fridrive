@@ -6,8 +6,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, Event, Health, ListFiles, MAX_LINE, PROBLEMS_LISTED, Problem, ProblemKind,
-    ProblemsPage, Reason, RpcError, SkippedKind, SkippedPage, Status, socket_path,
+    Client, ClientError, Event, Health, ListFiles, PROBLEMS_LISTED, Problem, ProblemKind,
+    ProblemsPage, Reason, RpcError, SkippedKind, SkippedPage, Status, Unwatched, socket_path,
 };
 
 struct RunningAgent {
@@ -1915,7 +1915,10 @@ async fn status_answers_with_problems_at_the_longest_paths() {
     assert_eq!(status.problems_total, FILES as u64);
     assert!((1..PROBLEMS_LISTED).contains(&status.why_incomplete.len()));
     let bytes = serde_json::to_vec(&status).unwrap().len();
-    assert!(bytes < MAX_LINE / 2, "{bytes} bytes leave too little room");
+    assert!(
+        bytes < fridrive_protocol::MAX_LINE / 2,
+        "{bytes} bytes leave too little room"
+    );
     let all = agent.client().await.problems().await.unwrap();
     assert_eq!(all.len(), FILES);
 }
@@ -2049,4 +2052,855 @@ async fn reads_torn_or_unchanged_leave_nothing_in_the_vault_once_their_version_i
     // chunks, nor did the Version itself.
     let (freed, held) = forget_every_version(&home);
     assert!(freed >= held, "freed {freed} of {held}");
+}
+
+/// Un-watches `folder`, as `fri unwatch` does.
+async fn unwatch(agent: &RunningAgent, folder: &Path) -> Unwatched {
+    agent.client().await.remove_folder(folder).await.unwrap()
+}
+
+/// The folder `folders` lists, with how many Files and items skipped, and
+/// whether it is missing.
+async fn watched(agent: &RunningAgent) -> Vec<(PathBuf, u64, u64, bool)> {
+    let list = agent.client().await.folders().await.unwrap();
+    (list.folders.into_iter())
+        .map(|w| (w.folder, w.files, w.skipped, w.missing))
+        .collect()
+}
+
+/// Saves a new file in `folder`, which is watched, and waits until it is
+/// recorded and the look that found it is over: the files of one look are
+/// recorded one after the other. On Linux all that happened before is looked at
+/// by then. The Mac tells of two folders in no fixed order, so a test waits for
+/// each change it needs, and only one that must see nothing leans on this.
+async fn settle(agent: &RunningAgent, folder: &Path, name: &str) {
+    let path = folder.join(name);
+    std::fs::write(&path, name).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !agent.paths(false).await.contains(&path) {
+        assert!(Instant::now() < deadline, "{name} is never recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Answered by the thread that looks, once it is done, changing nothing.
+    let never = agent
+        .client()
+        .await
+        .remove_folder(&folder.join("never"))
+        .await;
+    assert_eq!(refused(never), Reason::NoSuchFolder);
+}
+
+/// How many Versions the File at `path` has.
+async fn versions(agent: &RunningAgent, path: &Path) -> usize {
+    (agent.client().await.versions(path).await.unwrap().versions).len()
+}
+
+/// Waits until an edit gave the File at `path` its Version number `count`.
+async fn wait_for_edit(agent: &RunningAgent, path: &Path, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = versions(agent, path).await;
+        if now == count {
+            return;
+        }
+        assert!(
+            now < count && Instant::now() < deadline,
+            "the edit of {} is never recorded: it has {now} Versions, not {count}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn refused<T: std::fmt::Debug>(result: Result<T, ClientError>) -> Reason {
+    match result {
+        Err(ClientError::Rpc(e)) => e.reason(),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_folder_no_longer_watched_keeps_its_files_and_records_nothing_more() {
+    let (root, home, first) = dirs();
+    let second = first.with_file_name("second");
+    let (edited, same) = (first.join("sub/edited.txt"), first.join("same.txt"));
+    write(edited.clone(), "one");
+    write(same.clone(), "the same");
+    write(first.join("draft~"), "skipped");
+    write(second.join("b.txt"), "b");
+    let agent = started_with_library(&home).await;
+    assert_eq!(watched(&agent).await, []);
+    agent.client().await.add(&first).await.unwrap();
+    agent.client().await.add(&second).await.unwrap();
+    assert_eq!(
+        watched(&agent).await,
+        [(second.clone(), 1, 0, false), (first.clone(), 2, 1, false)]
+    );
+    let before = ids(&agent).await;
+
+    let gone = Unwatched {
+        folder: first.clone(),
+        files: 2,
+        missing: false,
+        within: None,
+        within_missing: false,
+        inner: Vec::new(),
+    };
+    assert_eq!(unwatch(&agent, &first).await, gone);
+    let left = [(second.clone(), 1, 0, false)];
+    assert_eq!(watched(&agent).await, left);
+    assert_eq!(agent.skipped().await, []);
+    #[cfg(target_os = "linux")]
+    assert_eq!(inotify_watches(agent.child.id()), 1);
+
+    // Its Files stay, with their Version and its Copy in the Vault.
+    let mut client = agent.client().await;
+    let file = client.versions(&edited).await.unwrap();
+    assert_eq!((file.versions.len(), file.trashed_ms), (1, None));
+    assert_eq!(
+        file.versions[0].stores.as_ref().map(Vec::len),
+        Some(1),
+        "a Copy in the Vault"
+    );
+    assert_eq!(file.on_disk, None, "no watched folder holds it");
+    let got = root.path().join("got.txt");
+    client.get(&edited, &got).await.unwrap();
+    assert_eq!(std::fs::read(&got).unwrap(), b"one");
+    assert_eq!(
+        refused(client.restore(&edited, u64::MAX).await),
+        Reason::NotInWatchedFolder
+    );
+
+    // Nothing in it is recorded any more, at once and after a restart.
+    std::fs::write(&edited, "two, unseen").unwrap();
+    write(first.join("new/unseen.txt"), "unseen");
+    settle(&agent, &second, "c.txt").await;
+    assert_eq!(versions(&agent, &edited).await, 1);
+    let status = agent.status().await;
+    assert_eq!(
+        (status.files, status.versions, status.trashed, status.health),
+        (4, 4, 0, Health::Ok)
+    );
+    drop(agent);
+    let agent = start(&home).await;
+    std::fs::write(&edited, "three, unseen").unwrap();
+    settle(&agent, &second, "d.txt").await;
+    assert_eq!(watched(&agent).await, [(second.clone(), 3, 0, false)]);
+    let status = agent.status().await;
+    assert_eq!((status.files, status.versions, status.trashed), (5, 5, 0));
+
+    // Added again it goes on where it was, and only what changed is read.
+    let opens = Opens::watch(&first);
+    agent.client().await.add(&first).await.unwrap();
+    let opened = opens.opened(cfg!(target_os = "linux").then_some(edited.as_path()));
+    assert!(!opened.contains(&same), "read again: {opened:?}");
+    if cfg!(target_os = "linux") {
+        assert!(
+            opened.contains(&edited),
+            "inotify reports opens: {opened:?}"
+        );
+    }
+    assert_eq!(
+        (
+            versions(&agent, &same).await,
+            versions(&agent, &edited).await
+        ),
+        (1, 2)
+    );
+    let after = ids(&agent).await;
+    for path in [&same, &edited] {
+        assert_eq!(after[path], before[path]);
+    }
+    agent.wait_for(6, 7).await;
+    std::fs::write(&same, "watched again").unwrap();
+    agent.wait_for(6, 8).await;
+
+    // A Store may be where it was, once it is not watched.
+    let store = first.join("store");
+    std::fs::create_dir(&store).unwrap();
+    assert_eq!(
+        refused(agent.client().await.add_store(&store, true).await),
+        Reason::OverlapsWatchedFolder
+    );
+    unwatch(&agent, &first).await;
+    (agent.client().await.add_store(&store, true).await).unwrap();
+}
+
+/// What is deleted in a folder while it is not watched stays in the Library,
+/// also once the folder, or the one it is in, is watched again.
+#[tokio::test]
+async fn nothing_deleted_in_a_folder_no_longer_watched_goes_to_the_trash() {
+    for stopped in [false, true] {
+        let (_root, home, folder) = dirs();
+        let above = folder.with_file_name("above");
+        let folder = {
+            std::fs::create_dir(&above).unwrap();
+            std::fs::rename(&folder, above.join("folder")).unwrap();
+            above.join("folder")
+        };
+        let names = ["folder/a.txt", "folder/b.txt", "folder/sub/c.txt"];
+        for name in names {
+            write(above.join(name), name);
+        }
+        let mut agent = started_with_library(&home).await;
+        agent.client().await.add(&folder).await.unwrap();
+        let before = ids(&agent).await;
+        unwatch(&agent, &folder).await;
+        if stopped {
+            // Killed the moment it said so.
+            (agent.child.kill().and_then(|()| agent.child.wait())).unwrap();
+        }
+        std::fs::remove_file(folder.join("b.txt")).unwrap();
+        std::fs::remove_dir_all(folder.join("sub")).unwrap();
+        if stopped {
+            agent = start(&home).await;
+        }
+
+        agent.client().await.add(&folder).await.unwrap();
+        wait_for_paths(&agent, &above, &names).await;
+        assert_eq!(agent.status().await.versions, 3);
+
+        // All of it gone, and then what it was in watched.
+        unwatch(&agent, &folder).await;
+        std::fs::remove_dir_all(&folder).unwrap();
+        if stopped {
+            drop(agent);
+            agent = start(&home).await;
+        }
+        agent.client().await.add(&above).await.unwrap();
+        wait_for_paths(&agent, &above, &names).await;
+
+        // Saved again where it was, one is that File, and recorded again:
+        // deleting it now is deleting it.
+        write(folder.join("b.txt"), "written again");
+        agent.wait_for(3, 4).await;
+        assert_eq!(ids(&agent).await, before);
+        std::fs::remove_file(folder.join("b.txt")).unwrap();
+        wait_for_trash(&agent, &above, &["folder/b.txt"]).await;
+    }
+}
+
+#[tokio::test]
+async fn of_two_folders_one_in_the_other_the_one_left_goes_on() {
+    let (_root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    write(outer.join("a.txt"), "a");
+    write(inner.join("sub/b.txt"), "b");
+    write(inner.join("gone.txt"), "recorded before, and never again");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&outer).await.unwrap();
+    agent.client().await.add(&inner).await.unwrap();
+    assert_eq!(
+        watched(&agent).await,
+        [(outer.clone(), 3, 0, false), (inner.clone(), 2, 0, false)]
+    );
+
+    // The inner one's Files are the outer one's.
+    let said = unwatch(&agent, &inner).await;
+    assert_eq!((said.files, said.within), (2, Some(outer.clone())));
+    std::fs::write(inner.join("sub/b.txt"), "b, edited").unwrap();
+    wait_for_edit(&agent, &inner.join("sub/b.txt"), 2).await;
+    std::fs::remove_file(inner.join("gone.txt")).unwrap();
+    wait_for_trash(&agent, &outer, &["inner/gone.txt"]).await;
+
+    // Without the outer one, only the inner one's are recorded, also that one
+    // of them was deleted that nothing else changed since.
+    settle(&agent, &inner, "gone too.txt").await;
+    agent.client().await.add(&inner).await.unwrap();
+    let said = unwatch(&agent, &outer).await;
+    assert_eq!(
+        (said.files, said.within, said.inner),
+        (1, None, vec![inner.clone()])
+    );
+    std::fs::remove_file(inner.join("gone too.txt")).unwrap();
+    let trash = ["inner/gone too.txt", "inner/gone.txt"];
+    wait_for_trash(&agent, &outer, &trash).await;
+    #[cfg(target_os = "linux")]
+    assert_eq!(inotify_watches(agent.child.id()), 2, "inner, inner/sub");
+    std::fs::remove_file(outer.join("a.txt")).unwrap();
+    std::fs::write(outer.join("unseen.txt"), "unseen").unwrap();
+    std::fs::write(inner.join("sub/b.txt"), "b, edited again").unwrap();
+    wait_for_edit(&agent, &inner.join("sub/b.txt"), 3).await;
+    settle(&agent, &inner, "c.txt").await;
+    let kept = [
+        outer.join("a.txt"),
+        inner.join("c.txt"),
+        inner.join("sub/b.txt"),
+    ];
+    assert_eq!(agent.paths(false).await, kept);
+
+    // Nor does what is left go to the Trash with the outer one back.
+    agent.client().await.add(&outer).await.unwrap();
+    wait_for_trash(&agent, &outer, &trash).await;
+    assert!(agent.paths(false).await.contains(&outer.join("a.txt")));
+}
+
+/// A folder watched on its own in one that is skipped is skipped with it once
+/// it no longer is.
+#[tokio::test]
+async fn a_folder_no_longer_watched_in_a_skipped_one_is_skipped_again() {
+    let (_root, home, folder) = dirs();
+    let built = folder.join("built");
+    let inner = built.join("inner");
+    write(built.join("CACHEDIR.TAG"), CACHE_TAG);
+    write(inner.join("a.txt"), "a");
+    write(inner.join("b.txt"), "b");
+    write(inner.join("c~"), "skipped");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    agent.client().await.add(&inner).await.unwrap();
+    agent.wait_for(2, 2).await;
+
+    let said = unwatch(&agent, &inner).await;
+    assert_eq!((said.files, said.within), (2, None));
+    let skipped = [(built.clone(), SkippedKind::CacheFolder)];
+    assert_eq!(agent.skipped().await, skipped);
+    std::fs::remove_file(inner.join("b.txt")).unwrap();
+    std::fs::write(inner.join("a.txt"), "a, unseen").unwrap();
+    settle(&agent, &folder, "later.txt").await;
+    let kept = ["built/inner/a.txt", "built/inner/b.txt", "later.txt"];
+    agent.client().await.add(&folder).await.unwrap();
+    wait_for_paths(&agent, &folder, &kept).await;
+    assert_eq!(agent.status().await.versions, 3);
+
+    // As is the skipped folder itself, watched on its own for a while.
+    agent.client().await.add(&built).await.unwrap();
+    assert_eq!(
+        agent.skipped().await,
+        [(inner.join("c~"), SkippedKind::TemporaryFile)]
+    );
+    assert_eq!(unwatch(&agent, &built).await.within, None);
+    assert_eq!(agent.skipped().await, skipped);
+
+    // One skipped by its name is so though it is gone just now.
+    let modules = folder.join("node_modules");
+    write(modules.join("a.js"), "a");
+    agent.client().await.add(&modules).await.unwrap();
+    std::fs::remove_dir_all(&modules).unwrap();
+    let said = unwatch(&agent, &modules).await;
+    assert_eq!((said.missing, said.within), (true, None));
+}
+
+/// A folder that is gone can be un-watched, and is then no problem any more.
+/// Its Files stay, though a watched folder it was in is still there.
+#[tokio::test]
+async fn a_missing_folder_is_un_watched_by_its_path_and_keeps_its_files() {
+    let (root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    let away = root.path().canonicalize().unwrap().join("away");
+    let names = ["inner/a.txt", "inner/b.txt", "outer.txt"];
+    for name in names {
+        write(outer.join(name), name);
+    }
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&outer).await.unwrap();
+    agent.client().await.add(&inner).await.unwrap();
+    let before = ids(&agent).await;
+
+    std::fs::rename(&inner, &away).unwrap();
+    agent.wait_until(|s| s.health == Health::Incomplete).await;
+    assert_eq!(
+        watched(&agent).await,
+        [(outer.clone(), 3, 0, false), (inner.clone(), 2, 0, true)]
+    );
+    let said = unwatch(&agent, &inner).await;
+    assert_eq!(
+        (said.files, said.missing, said.within),
+        (2, true, Some(outer.clone()))
+    );
+    assert_eq!(watched(&agent).await, [(outer.clone(), 3, 0, false)]);
+    assert_eq!(agent.status().await.health, Health::Ok);
+
+    // Whatever looks at the outer one next.
+    agent.client().await.add(&outer).await.unwrap();
+    wait_for_paths(&agent, &outer, &names).await;
+    drop(agent);
+    let agent = start(&home).await;
+    agent.client().await.add(&outer).await.unwrap();
+    wait_for_paths(&agent, &outer, &names).await;
+
+    // Back in its place, it is the outer one's, as it was.
+    std::fs::rename(&away, &inner).unwrap();
+    settle(&agent, &inner, "c.txt").await;
+    assert_eq!(agent.status().await.versions, 4);
+    // Looked at, so that its deletion says something again.
+    std::fs::write(inner.join("b.txt"), "b, edited").unwrap();
+    wait_for_edit(&agent, &inner.join("b.txt"), 2).await;
+    std::fs::remove_file(inner.join("b.txt")).unwrap();
+    wait_for_trash(&agent, &outer, &["inner/b.txt"]).await;
+    let after = ids(&agent).await;
+    assert_eq!(after[&inner.join("a.txt")], before[&inner.join("a.txt")]);
+
+    // The last one, gone too: nothing is wrong, and nothing is lost.
+    let left = agent.paths(false).await;
+    std::fs::rename(&outer, &away).unwrap();
+    agent.wait_until(|s| s.health == Health::Incomplete).await;
+    unwatch(&agent, &outer).await;
+    let status = agent.status().await;
+    assert_eq!((status.health, status.trashed), (Health::Ok, 1));
+    assert_eq!(agent.paths(false).await, left);
+}
+
+/// Makes the watched `folder` missing from the next start of the Agent on: as
+/// if it had been on another disk when it was added.
+fn on_another_disk(home: &Path, folder: &Path) {
+    let index = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
+    let there = "UPDATE folders SET volume = x'00' WHERE path = ?1";
+    let changed = index.execute(there, [folder.as_os_str().as_encoded_bytes()]);
+    assert_eq!(changed.unwrap(), 1);
+}
+
+/// With another disk in the place of the outer folder too, nothing on it is
+/// read, un-watched or not, until `add` accepts it.
+#[tokio::test]
+async fn a_folder_un_watched_in_a_missing_one_has_nothing_read_there() {
+    let (_root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    let other = outer.with_file_name("other");
+    std::fs::create_dir(&other).unwrap();
+    for name in ["inner/a.txt", "inner/gone.txt"] {
+        write(outer.join(name), name);
+    }
+    let agent = started_with_library(&home).await;
+    for folder in [&outer, &inner, &other] {
+        agent.client().await.add(folder).await.unwrap();
+    }
+    drop(agent);
+    on_another_disk(&home, &outer);
+    on_another_disk(&home, &inner);
+    std::fs::write(inner.join("a.txt"), "of another disk").unwrap();
+    std::fs::write(inner.join("foreign.txt"), "of another disk").unwrap();
+    std::fs::remove_file(inner.join("gone.txt")).unwrap();
+    let agent = start(&home).await;
+    agent.wait_until(|s| s.problems_total == 2).await;
+
+    let said = unwatch(&agent, &inner).await;
+    assert_eq!((said.files, said.within), (2, Some(outer.clone())));
+    assert!(said.missing && said.within_missing);
+    std::fs::write(inner.join("a.txt"), "of another disk, edited").unwrap();
+    settle(&agent, &other, "b.txt").await;
+    let status = agent.status().await;
+    assert_eq!((status.files, status.versions, status.trashed), (3, 3, 0));
+
+    agent.client().await.add(&outer).await.unwrap();
+    agent.wait_for(4, 5).await;
+    assert_eq!(agent.status().await.trashed, 0);
+}
+
+/// Un-watched right after it went, before the watcher told of it: a folder's
+/// Files do not go to the Trash with the outer one's next look.
+#[tokio::test]
+async fn a_folder_that_just_went_keeps_its_files_once_un_watched() {
+    let (root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    write(inner.join("a.txt"), "a");
+    // With no watcher, nothing ever tells of it.
+    let no_watcher = root.path().join("no-watcher");
+    std::fs::write(&no_watcher, b"").unwrap();
+    let agent = start_with(&home, &[("FRIDRIVE_TEST_NO_WATCHER_FILE", &no_watcher)]).await;
+    agent.client().await.init().await.unwrap();
+    agent.client().await.add(&outer).await.unwrap();
+    agent.client().await.add(&inner).await.unwrap();
+    std::fs::rename(&inner, root.path().join("away")).unwrap();
+    let said = unwatch(&agent, &inner).await;
+    assert_eq!((said.missing, said.within), (true, Some(outer.clone())));
+    agent.client().await.add(&outer).await.unwrap();
+    wait_for_paths(&agent, &outer, &["inner/a.txt"]).await;
+}
+
+/// With another disk in its place, a folder is missing, and nothing tells of
+/// what changes there. Un-watched, it is the outer one's, as it is now.
+#[tokio::test]
+async fn a_folder_another_disk_took_the_place_of_is_looked_at_once_un_watched() {
+    let (_root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    for name in ["inner/sub/a.txt", "inner/b.txt", "inner/gone.txt"] {
+        write(outer.join(name), name);
+    }
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&outer).await.unwrap();
+    agent.client().await.add(&inner).await.unwrap();
+    drop(agent);
+    on_another_disk(&home, &inner);
+    let agent = start(&home).await;
+    agent.wait_until(|s| s.health == Health::Incomplete).await;
+    std::fs::remove_file(inner.join("gone.txt")).unwrap();
+    std::fs::write(inner.join("sub/a.txt"), "edited while missing").unwrap();
+
+    let said = unwatch(&agent, &inner).await;
+    assert_eq!((said.missing, said.within), (true, Some(outer.clone())));
+    assert!(!said.within_missing);
+    wait_for_edit(&agent, &inner.join("sub/a.txt"), 2).await;
+    // Watched from then on, and no longer marked: a deletion is one.
+    settle(&agent, &inner.join("sub"), "new.txt").await;
+    std::fs::remove_file(inner.join("b.txt")).unwrap();
+    wait_for_trash(&agent, &outer, &["inner/b.txt"]).await;
+    agent.client().await.add(&outer).await.unwrap();
+    wait_for_trash(&agent, &outer, &["inner/b.txt"]).await;
+}
+
+/// A missing folder that is back but was not looked at yet: what was deleted
+/// from it meanwhile was not deleted while it was watched.
+#[tokio::test]
+async fn a_folder_back_but_not_looked_at_keeps_its_files_once_un_watched() {
+    let (root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    let away = root.path().canonicalize().unwrap().join("away");
+    write(inner.join("a.txt"), "a");
+    write(inner.join("gone.txt"), "gone");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&outer).await.unwrap();
+    agent.client().await.add(&inner).await.unwrap();
+    std::fs::rename(&inner, &away).unwrap();
+    agent.wait_until(|s| s.health == Health::Incomplete).await;
+    std::fs::remove_file(away.join("gone.txt")).unwrap();
+    // Missing folders are looked for every 2 seconds from here on.
+    settle(&agent, &outer, "b.txt").await;
+    std::fs::rename(&away, &inner).unwrap();
+    unwatch(&agent, &inner).await;
+
+    agent.client().await.add(&outer).await.unwrap();
+    let kept = ["b.txt", "inner/a.txt", "inner/gone.txt"];
+    wait_for_paths(&agent, &outer, &kept).await;
+    std::fs::remove_file(inner.join("a.txt")).unwrap();
+    wait_for_trash(&agent, &outer, &["inner/a.txt"]).await;
+}
+
+/// A file that took the place of the folder is a File at its very path, and
+/// stays as those below it do.
+#[tokio::test]
+async fn a_file_in_place_of_a_folder_no_longer_watched_stays_once_deleted() {
+    let (_root, home, other) = dirs();
+    let above = other.with_file_name("above");
+    let folder = above.join("folder");
+    write(folder.join("a.txt"), "a");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&other).await.unwrap();
+    agent.client().await.add(&folder).await.unwrap();
+    // Both in one burst, or the folder is only missing: then done again.
+    for round in 0.. {
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "a file now").unwrap();
+        settle(&agent, &other, &format!("{round}.txt")).await;
+        if agent.paths(false).await.contains(&folder) {
+            break;
+        }
+        assert!(round < 20, "the file is never recorded");
+        std::fs::remove_file(&folder).unwrap();
+        write(folder.join("a.txt"), "a");
+        agent.client().await.add(&folder).await.unwrap();
+    }
+    let kept = agent.paths(false).await;
+    unwatch(&agent, &folder).await;
+    std::fs::remove_file(&folder).unwrap();
+    agent.client().await.add(&above).await.unwrap();
+    assert_eq!(agent.paths(true).await, <[PathBuf; 0]>::default());
+    assert_eq!(agent.paths(false).await, kept);
+}
+
+/// What was saved in another folder just before is not forgotten with the one
+/// un-watched.
+#[tokio::test]
+async fn a_save_elsewhere_just_before_an_un_watching_is_recorded() {
+    let (_root, home, folder) = dirs();
+    let other = folder.with_file_name("other");
+    std::fs::create_dir(&other).unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&other).await.unwrap();
+    for round in 1..=5 {
+        agent.client().await.add(&folder).await.unwrap();
+        std::fs::write(other.join(format!("{round}.txt")), "saved").unwrap();
+        // Time for the watcher to tell of it, not for it to be looked at.
+        agent.status().await;
+        unwatch(&agent, &folder).await;
+        agent.wait_for(round, round).await;
+    }
+}
+
+/// With a link to another watched folder in its place, the folder un-watched
+/// is the one listed by that path, not the one the link leads to.
+#[tokio::test]
+async fn a_folder_a_link_took_the_place_of_is_the_one_un_watched() {
+    let (_root, home, first) = dirs();
+    let second = first.with_file_name("second");
+    write(first.join("a.txt"), "a");
+    std::fs::create_dir(&second).unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&first).await.unwrap();
+    agent.client().await.add(&second).await.unwrap();
+
+    std::fs::rename(&first, second.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&second, &first).unwrap();
+    assert_eq!(unwatch(&agent, &first).await.folder, first);
+    assert_eq!(watched(&agent).await.len(), 1);
+    settle(&agent, &second, "b.txt").await;
+    assert_eq!(agent.paths(true).await, <[PathBuf; 0]>::default());
+
+    // One that is not listed is followed, as `fri add` follows it.
+    assert_eq!(unwatch(&agent, &first).await.folder, second);
+    assert_eq!(watched(&agent).await, []);
+}
+
+/// A file moved from a folder no longer watched to a watched one is that
+/// File; edited meanwhile it is a new one, and the other stays.
+#[tokio::test]
+async fn a_file_moved_out_of_a_folder_no_longer_watched_keeps_its_identity() {
+    let (_root, home, first) = dirs();
+    let second = first.with_file_name("second");
+    std::fs::create_dir(&second).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        write(first.join(name), name);
+    }
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&first).await.unwrap();
+    agent.client().await.add(&second).await.unwrap();
+    let before = ids(&agent).await;
+    unwatch(&agent, &first).await;
+
+    std::fs::rename(first.join("a.txt"), second.join("a.txt")).unwrap();
+    std::fs::write(first.join("b.txt"), "b, edited unseen").unwrap();
+    std::fs::rename(first.join("b.txt"), second.join("b.txt")).unwrap();
+    let root = first.parent().unwrap();
+    let there = ["second/a.txt", "second/b.txt", "watched/b.txt"];
+    wait_for_paths(&agent, root, &there).await;
+    let after = ids(&agent).await;
+    assert_eq!(after[&second.join("a.txt")], before[&first.join("a.txt")]);
+    assert_eq!(after[&first.join("b.txt")], before[&first.join("b.txt")]);
+    assert_ne!(after[&second.join("b.txt")], before[&first.join("b.txt")]);
+    // Nor does the folder, back again, take that for a deletion.
+    agent.client().await.add(&first).await.unwrap();
+    assert_eq!(ids(&agent).await, after);
+    assert_eq!(agent.status().await.trashed, 0);
+}
+
+#[tokio::test]
+async fn only_a_folder_that_was_added_is_un_watched() {
+    let (root, home, folder) = dirs();
+    std::fs::create_dir(folder.join("sub")).unwrap();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    assert_eq!(refused(client.folders().await), Reason::NoLibrary);
+    assert_eq!(
+        refused(client.remove_folder(&folder).await),
+        Reason::NoLibrary
+    );
+    client.init().await.unwrap();
+    client.add(&folder).await.unwrap();
+
+    let never = root.path().canonicalize().unwrap().join("never/there");
+    for other in [&folder.join("sub"), &never] {
+        match client.remove_folder(other).await {
+            Err(ClientError::Rpc(e)) => {
+                assert_eq!(
+                    (e.code, e.reason()),
+                    (RpcError::NOT_FOUND, Reason::NoSuchFolder)
+                );
+                assert_eq!(e.data.unwrap().path.as_ref(), Some(other));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(
+        refused(client.remove_folder(Path::new("watched")).await),
+        Reason::NotAbsolute
+    );
+    client.remove_folder(&folder).await.unwrap();
+    assert_eq!(
+        refused(client.remove_folder(&folder).await),
+        Reason::NoSuchFolder
+    );
+}
+
+/// An un-watching that cannot be written down has not happened: the folder
+/// is still watched, then and after a restart.
+#[tokio::test]
+async fn a_folder_whose_un_watching_cannot_be_noted_is_still_watched() {
+    let (_root, home, folder) = dirs();
+    write(folder.join("a.txt"), "a");
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+
+    let index = rusqlite::Connection::open(home.join("folders.sqlite")).unwrap();
+    index.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        refused(agent.client().await.remove_folder(&folder).await),
+        Reason::Internal
+    );
+    index.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(watched(&agent).await, [(folder.clone(), 1, 0, false)]);
+    settle(&agent, &folder, "b.txt").await;
+    drop(agent);
+    let agent = start(&home).await;
+    std::fs::remove_file(folder.join("a.txt")).unwrap();
+    wait_for_trash(&agent, &folder, &["a.txt"]).await;
+}
+
+/// Killed at any moment while it un-watches a folder, the Agent has done all of
+/// it or nothing: a file deleted then goes to the Trash only if the folder is
+/// still watched.
+#[tokio::test]
+async fn a_folder_un_watched_by_an_agent_that_is_killed_is_so_whole_or_not_at_all() {
+    let (_root, home, folder) = dirs();
+    let mut agent = started_with_library(&home).await;
+    let mut trashed = Vec::new();
+    for round in 0..12 {
+        agent.client().await.add(&folder).await.unwrap();
+        let name = format!("{round:02}.txt");
+        settle(&agent, &folder, &name).await;
+        let mut client = agent.client().await;
+        let killed_after = Duration::from_micros(400 * round);
+        let answer = tokio::time::timeout(killed_after, client.remove_folder(&folder)).await;
+        drop(agent);
+        std::fs::remove_file(folder.join(&name)).unwrap();
+        agent = start(&home).await;
+        let still = !watched(&agent).await.is_empty();
+        if let Ok(answer) = answer {
+            answer.unwrap();
+            assert!(!still, "un-watched, and watched again");
+        }
+        if still {
+            trashed.push(folder.join(&name));
+        }
+        agent.client().await.add(&folder).await.unwrap();
+        assert_eq!(agent.paths(true).await, trashed, "round {round}");
+    }
+}
+
+/// Added and un-watched at once, a folder is one of the two, and all that is
+/// said of it agrees.
+#[tokio::test]
+async fn a_folder_added_while_it_is_un_watched_is_listed_as_it_is() {
+    let (_root, home, folder) = dirs();
+    let other = folder.with_file_name("other");
+    let store = folder.join("store");
+    for dir in [&other, &store] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&other).await.unwrap();
+    agent.client().await.add(&folder).await.unwrap();
+    let (mut one, mut two) = (agent.client().await, agent.client().await);
+    for round in 0..8 {
+        // Either may be first; the un-watching may find nothing to do.
+        let (removed, added) = tokio::join!(one.remove_folder(&folder), two.add(&folder));
+        added.unwrap();
+        if let Err(e) = removed {
+            assert_eq!(refused::<()>(Err(e)), Reason::NoSuchFolder);
+        }
+        let listed = watched(&agent).await.iter().any(|w| w.0 == folder);
+        let name = format!("{round}.txt");
+        std::fs::write(folder.join(&name), &name).unwrap();
+        settle(&agent, &other, &name).await;
+        if listed {
+            settle(&agent, &folder, &name).await;
+        }
+        assert_eq!(
+            agent.paths(false).await.contains(&folder.join(&name)),
+            listed
+        );
+    }
+    agent.client().await.add(&folder).await.unwrap();
+    assert_eq!(
+        refused(agent.client().await.add_store(&store, true).await),
+        Reason::OverlapsWatchedFolder
+    );
+}
+
+/// With no folder left to watch, that there is no watcher is no problem; one
+/// added after that is watched.
+#[tokio::test]
+async fn with_no_folder_left_no_watcher_is_missed() {
+    let (root, home, folder) = dirs();
+    let no_watcher = root.path().join("no-watcher");
+    std::fs::write(&no_watcher, b"").unwrap();
+    let agent = start_with(&home, &[("FRIDRIVE_TEST_NO_WATCHER_FILE", &no_watcher)]).await;
+    agent.client().await.init().await.unwrap();
+    agent.client().await.add(&folder).await.unwrap();
+    agent.wait_until(|s| s.health == Health::Incomplete).await;
+    unwatch(&agent, &folder).await;
+    assert_eq!(agent.status().await.health, Health::Ok);
+
+    std::fs::remove_file(&no_watcher).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        agent.client().await.add(&folder).await.unwrap();
+        settle(&agent, &folder, name).await;
+        assert_eq!(agent.status().await.health, Health::Ok);
+        unwatch(&agent, &folder).await;
+        #[cfg(target_os = "linux")]
+        assert_eq!(inotify_watches(agent.child.id()), 0);
+    }
+}
+
+/// Another disk in the place of a watched folder and one in it, of which only
+/// the inner one was accepted: that one is watched, and what is wrong in it
+/// said, though the outer one goes on being missing and looked for.
+#[tokio::test]
+async fn a_folder_accepted_in_a_missing_one_is_watched() {
+    let (_root, home, outer) = dirs();
+    let inner = outer.join("inner");
+    let other = outer.with_file_name("other");
+    let locked = inner.join("locked");
+    for dir in [&other, &locked] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let agent = started_with_library(&home).await;
+    for dir in [&outer, &inner, &other] {
+        agent.client().await.add(dir).await.unwrap();
+    }
+    drop(agent);
+    on_another_disk(&home, &outer);
+    on_another_disk(&home, &inner);
+    chmod(&locked, 0o000);
+    let agent = start(&home).await;
+    let missing = async || {
+        let list = watched(&agent).await.into_iter();
+        list.filter(|w| w.3).map(|w| w.0).collect::<Vec<_>>()
+    };
+    // Said once the first look found them so.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while missing().await != [outer.clone(), inner.clone()] {
+        assert!(Instant::now() < deadline, "never missing");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let kept_out = agent.client().await.add(&inner).await.is_err();
+    // SAFETY: it only says who runs this.
+    assert!(kept_out || unsafe { libc::geteuid() } == 0);
+
+    // Another that is found again only by the look for those missing.
+    std::fs::remove_dir(&other).unwrap();
+    agent
+        .wait_until(|s| s.problems.iter().any(|p| p.contains("/other is missing")))
+        .await;
+    std::fs::create_dir(&other).unwrap();
+    agent
+        .wait_until(|s| !s.problems.iter().any(|p| p.contains("/other is missing")))
+        .await;
+    settle(&agent, &other, "a.txt").await;
+    settle(&agent, &inner, "a.txt").await;
+    assert_eq!(missing().await, std::slice::from_ref(&outer));
+    if kept_out {
+        let problems = agent.status().await.problems.join("\n");
+        assert!(problems.contains("cannot list"), "{problems}");
+    }
+    chmod(&locked, 0o755);
+}
+
+/// One stream watches every folder on the Mac, and is made anew without the one
+/// un-watched: what it may not tell of is found by a look at the others. Here
+/// that is an edit through another name of the file, outside.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_folders_left_are_looked_at_once_one_is_no_longer_watched() {
+    let (_root, home, folder) = dirs();
+    let other = folder.with_file_name("other");
+    let outside = folder.with_file_name("outside.txt");
+    std::fs::create_dir(&other).unwrap();
+    write(folder.join("a.txt"), "a");
+    std::fs::hard_link(folder.join("a.txt"), &outside).unwrap();
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap();
+    agent.client().await.add(&other).await.unwrap();
+    std::fs::write(&outside, "a, edited outside").unwrap();
+    unwatch(&agent, &other).await;
+    wait_for_edit(&agent, &folder.join("a.txt"), 2).await;
 }
