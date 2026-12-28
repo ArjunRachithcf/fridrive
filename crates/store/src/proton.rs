@@ -41,6 +41,8 @@ const MARKER: &str = "fridrive-store";
 const PACK_EXT: &str = ".pack";
 /// What the CLI says when no session is signed in.
 const SIGNED_OUT: &str = "You need to login first";
+/// How many characters are kept of what the CLI says as it fails.
+const SAID_KEPT: usize = 2000;
 /// How long a call that moves no pack may take before it is given up.
 const META_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// How long an upload or download of one pack may take.
@@ -395,6 +397,8 @@ impl ProtonDrive {
         if let Some(name) = not_found {
             return Err(Cli::NotFound(name.to_owned()));
         }
+        // `status` shows it, in more than one place.
+        let said: String = said.chars().take(SAID_KEPT).collect();
         Err(Cli::Failed(format!("Proton Drive {}: {said}", self.folder)))
     }
 
