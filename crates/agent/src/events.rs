@@ -372,6 +372,7 @@ fn tell(send: &impl Fn(Event), told: &mut Told, now: Now, catalog_changed: bool)
         send(Event::HealthChanged {
             health: health.health,
             why_incomplete: health.why_incomplete.clone(),
+            problems_total: health.problems_total,
             stopped: health.stopped.clone(),
             why_stopped: health.why_stopped.clone(),
         });

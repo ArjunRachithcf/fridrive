@@ -2,6 +2,7 @@
 //! Every client talks to it over the local socket (ADR 0002).
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -15,13 +16,13 @@ use fridrive_protocol::{
     DeviceEntry, DeviceList, DeviceRemoved, Done, FailingKind, FileEntry, FileList, FileVersions,
     GetFile, HELLO_WITHOUT_RANGE, Health, Hello, HelloParams, Init, Join, JoinAsking, JoinCode,
     LetGo, Line, ListFiles, MAX_LINE, Media, Need, Newest, Next, OldChunkWait, PAGE_MOST,
-    PROTOCOL_VERSION, Problem, ProblemKind, ProtocolRange, Pushed, REMOVAL_START, Reason, Recover,
-    Recovered, Refuse, RemoveDevice, RemoveStore, RenameDevice, Response, Restore, Review,
-    ReviewPage, RpcError, Rule, RuleEffect, RuleSet, SHORT_LISTED, SamePath, SamePathAnswer,
-    SetRule, ShortFile, ShortFiles, ShortFilesPage, Skipped, SkippedPage, Space, Status, Step,
-    Stop, StopKind, StoreAdded, StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus,
-    TakenStore, Takeover, Unmeetable, VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home,
-    method, read_line, socket_path,
+    PROBLEMS_LISTED, PROTOCOL_VERSION, Problem, ProblemKind, ProblemList, ProblemsPage,
+    ProtocolRange, Pushed, REMOVAL_START, Reason, Recover, Recovered, Refuse, RemoveDevice,
+    RemoveStore, RenameDevice, Response, Restore, Review, ReviewPage, RpcError, Rule, RuleEffect,
+    RuleSet, SHORT_LISTED, SamePath, SamePathAnswer, SetRule, ShortFile, ShortFiles,
+    ShortFilesPage, Skipped, SkippedPage, Space, Status, Step, Stop, StopKind, StoreAdded,
+    StoreEntry, StoreList, StoreRemoved, StoreStatus, SyncStatus, TakenStore, Takeover, Unmeetable,
+    VersionEntry, VersionsOf, WaitedIn, WaitsFor, Watched, home, method, read_line, socket_path,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -114,7 +115,9 @@ struct Agent {
 #[derive(Clone, PartialEq)]
 struct HealthNow {
     health: Health,
+    /// The first of what is wrong, and how much there is in all.
     why_incomplete: Vec<Problem>,
+    problems_total: u64,
     stopped: Option<String>,
     why_stopped: Option<Stop>,
 }
@@ -178,6 +181,7 @@ impl Agent {
             method::DEVICES => self.devices().await,
             method::STORES => self.stores().await,
             method::ALERTS => self.alert_list().await,
+            method::PROBLEMS => self.problems(params).await,
             method::SHORT_FILES => self.short_files(params).await,
             method::ACTIVITY => self.activity(params).await,
             method::COST => self.cost(params).await,
@@ -220,6 +224,7 @@ impl Agent {
                 skipped: 0,
                 problems: Vec::new(),
                 why_incomplete: Vec::new(),
+                problems_total: 0,
                 stopped: None,
                 why_stopped: None,
                 takeover: None,
@@ -308,6 +313,7 @@ impl Agent {
                 .map(|p| p.what.clone())
                 .collect(),
             why_incomplete: health.why_incomplete,
+            problems_total: health.problems_total,
             stopped: health.stopped,
             why_stopped: health.why_stopped,
             takeover,
@@ -325,10 +331,45 @@ impl Agent {
     /// `status` and `Event::HealthChanged` say it, with the takeover that
     /// still waits for its code.
     fn health(&self, library: &Library) -> Result<(HealthNow, Option<Takeover>), String> {
-        let mut problems = library.folders.problems();
         let (stopped, why_stopped) = library.stopped()?.unzip();
+        let (problems, takeover) = self.wrong(library, why_stopped.as_ref())?;
+        let health = if stopped.is_some() {
+            Health::Stopped
+        } else if problems.is_empty() {
+            Health::Ok
+        } else {
+            Health::Incomplete
+        };
+        let problems_total = problems.len() as u64;
+        // As a page of `problems`, so very long paths do not make it too long.
+        let first = pages::take(
+            pages::Take::Page(PROBLEMS_LISTED),
+            problems,
+            Ok::<_, RpcError>,
+            problem_cursor,
+        )
+        .map_err(|e| e.message)?;
+        let now = HealthNow {
+            health,
+            why_incomplete: first.items,
+            problems_total,
+            stopped,
+            why_stopped,
+        };
+        Ok((now, takeover))
+    }
+
+    /// Everything wrong on this Device, which stopped if `why_stopped` says
+    /// so, in the order of `place`, with the takeover that still waits for
+    /// its code.
+    fn wrong(
+        &self,
+        library: &Library,
+        why_stopped: Option<&Stop>,
+    ) -> Result<(Vec<Problem>, Option<Takeover>), String> {
+        let mut problems = library.folders.problems();
         // Said only until the removal itself was shown here.
-        let known = (why_stopped.as_ref()).is_some_and(|s: &Stop| s.kind == StopKind::Removed);
+        let known = why_stopped.is_some_and(|s| s.kind == StopKind::Removed);
         let removed_by = match known {
             true => Vec::new(),
             false => library.links.removed_by(),
@@ -350,7 +391,7 @@ impl Agent {
                 let takeover = library.takeover(pending)?;
                 // While it waits, that others do not know this Device yet
                 // is as it should be.
-                if takeover.is_none() && stopped.is_none() {
+                if takeover.is_none() && why_stopped.is_none() {
                     for by in library.links.not_approved_by() {
                         // An approval may only be on its way there (#247).
                         if !library.catalog.apart_from(by).map_err(|e| e.to_string())? {
@@ -371,11 +412,11 @@ impl Agent {
                 takeover
             }
             // Joining again, all a stopped Device can do, moves it aside.
-            Err(_) if stopped.is_some() => None,
+            Err(_) if why_stopped.is_some() => None,
             // Said, never taken as none, and the rest of `status` still
-            // answers (#225). First, as a client may show only the first few.
+            // answers (#225).
             Err(why) => {
-                let problem = Problem {
+                problems.push(Problem {
                     kind: ProblemKind::TakeoverUnreadable,
                     path: Some(takeover::path(&self.home)),
                     device: None,
@@ -384,25 +425,39 @@ impl Agent {
                          takes over other Devices' Stores, so while it is there this Device \
                          releases no Copy from its Vault and writes to no other Device's Store"
                     ),
-                };
-                problems.insert(0, problem);
+                });
                 None
             }
         };
-        let health = if stopped.is_some() {
-            Health::Stopped
-        } else if problems.is_empty() {
-            Health::Ok
-        } else {
-            Health::Incomplete
+        problems.sort_by(|a, b| place(a).cmp(&place(b)));
+        Ok((problems, takeover))
+    }
+
+    /// A page of everything wrong on this Device, in the order `status`
+    /// lists the first of it (ADR 0026, point 16).
+    async fn problems(&self, params: Value) -> Result<Value, RpcError> {
+        let ProblemsPage { after, limit } = parse_or_default(params)?;
+        let take = pages::Take::asked(true, limit)?;
+        let after = after.as_deref().map(pages::bytes_of).transpose()?;
+        let after = match after.as_deref() {
+            None => None,
+            Some([group, about @ .., kind]) => {
+                Some((*group, Path::new(OsStr::from_bytes(about)), *kind))
+            }
+            Some(_) => return Err(pages::bad_cursor()),
         };
-        let now = HealthNow {
-            health,
-            why_incomplete: problems,
-            stopped,
-            why_stopped,
-        };
-        Ok((now, takeover))
+        let library = self.library.lock().await;
+        let library = library.as_ref().ok_or_else(no_library)?;
+        let why_stopped = library.stopped().map_err(internal)?.map(|(_, why)| why);
+        let (mut problems, _) = (self.wrong(library, why_stopped.as_ref())).map_err(internal)?;
+        problems.retain(|p| after.is_none_or(|after| place(p) > after));
+        let page = pages::take(take, problems, Ok::<_, RpcError>, problem_cursor)?;
+        to_value(ProblemList {
+            problems: page.items,
+            next: page.next,
+            events_seq: self.events_seq.load(Ordering::SeqCst),
+            events_run: self.events_run.clone(),
+        })
     }
 
     /// Every Store, as `status` lists them (ADR 0026, point 16).
@@ -2740,6 +2795,37 @@ fn retiring_alerts(
         alerts.push(alert);
     }
     alerts
+}
+
+/// Where `problem` stands in the list of what is wrong, whatever else is in
+/// it: its group, the Device or path it is about, and its kind. Of the
+/// folders' problems there can be thousands and a client may show only the
+/// first few, so the others, which are few, come before them.
+fn place(problem: &Problem) -> (u8, &Path, u8) {
+    let (group, kind) = match problem.kind {
+        ProblemKind::TakeoverUnreadable => (0, 0),
+        ProblemKind::RemovedBy => (1, 0),
+        ProblemKind::NotApprovedBy => (1, 1),
+        ProblemKind::WatcherStopped => (2, 0),
+        ProblemKind::FolderMissing => (3, 0),
+        ProblemKind::CannotWatch => (3, 1),
+        ProblemKind::CannotList => (3, 2),
+        ProblemKind::CannotRecord => (3, 3),
+        ProblemKind::KeepsChanging => (3, 4),
+        ProblemKind::Other => (4, 0),
+    };
+    let about = match (&problem.device, &problem.path) {
+        (Some(device), _) => Path::new(device),
+        (None, Some(path)) => path,
+        (None, None) => Path::new(""),
+    };
+    (group, about, kind)
+}
+
+/// `place` as a cursor, which marks the place also once the problem is gone.
+fn problem_cursor(problem: &Problem) -> String {
+    let (group, about, kind) = place(problem);
+    pages::bytes_cursor(&[&[group], about.as_os_str().as_bytes(), &[kind]].concat())
 }
 
 /// No question waiting starts with `id`, or none does any more.

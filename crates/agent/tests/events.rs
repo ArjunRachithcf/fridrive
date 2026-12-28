@@ -376,6 +376,7 @@ async fn a_subscriber_hears_a_watched_folder_go_missing_and_come_back() {
         Event::HealthChanged {
             health: Health::Incomplete,
             why_incomplete,
+            problems_total: 1,
             stopped: None,
             why_stopped: None,
         } => Some(why_incomplete.clone()),

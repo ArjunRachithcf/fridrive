@@ -6,8 +6,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, Health, ListFiles, Reason, RpcError, SkippedKind, SkippedPage, Status,
-    socket_path,
+    Client, ClientError, Event, Health, ListFiles, PROBLEMS_LISTED, Problem, ProblemsPage, Reason,
+    RpcError, SkippedKind, SkippedPage, Status, socket_path,
 };
 
 struct RunningAgent {
@@ -1751,6 +1751,134 @@ async fn what_cannot_be_read_is_reported_and_recorded_once_it_can() {
     chmod(&outside, 0o644);
     agent.wait_for(2, 2).await;
     agent.wait_until(|s| s.health == Health::Ok).await;
+}
+
+/// Makes files `names` in `folder` that this user cannot read; whether that
+/// holds, as root reads everything.
+fn unreadable(folder: &Path, names: impl Iterator<Item = String>) -> bool {
+    let mut last = None;
+    for name in names {
+        let file = folder.join(name);
+        std::fs::write(&file, "private").unwrap();
+        chmod(&file, 0o000);
+        last = Some(file);
+    }
+    std::fs::read(last.unwrap()).is_err()
+}
+
+fn paths(problems: &[Problem]) -> Vec<PathBuf> {
+    problems.iter().map(|p| p.path.clone().unwrap()).collect()
+}
+
+/// `status` and its event list the first of 6,000 problems and count them all,
+/// so the reply fits in one line; `problems` lists every one.
+#[tokio::test]
+async fn status_answers_with_thousands_of_problems_and_counts_them() {
+    const FILES: usize = 6000;
+    let (_root, home, folder) = dirs();
+    if !unreadable(&folder, (0..FILES).map(|n| format!("{n:04}.txt"))) {
+        return;
+    }
+    let agent = started_with_library(&home).await;
+    let mut events = agent.client().await;
+    events.subscribe().await.unwrap();
+    let err = agent.client().await.add(&folder).await.unwrap_err();
+    assert!(err.to_string().contains("problem(s)"), "{err}");
+
+    let status = agent.status().await;
+    assert_eq!(status.health, Health::Incomplete);
+    assert_eq!(status.problems_total, FILES as u64);
+    assert_eq!(status.why_incomplete.len(), PROBLEMS_LISTED);
+    let said: Vec<_> = (status.why_incomplete.iter())
+        .map(|p| p.what.clone())
+        .collect();
+    assert_eq!(status.problems, said);
+
+    let all = agent.client().await.problems().await.unwrap();
+    let expected: Vec<_> = (0..FILES)
+        .map(|n| folder.join(format!("{n:04}.txt")))
+        .collect();
+    assert_eq!(paths(&all), expected);
+    assert_eq!(all[..PROBLEMS_LISTED], status.why_incomplete);
+
+    let told = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Event::HealthChanged {
+                why_incomplete,
+                problems_total,
+                ..
+            } = events.next_event().await.unwrap()
+            {
+                assert!(why_incomplete.len() <= PROBLEMS_LISTED);
+                if problems_total == FILES as u64 {
+                    return why_incomplete;
+                }
+            }
+        }
+    });
+    assert_eq!(told.await.expect("never told"), status.why_incomplete);
+}
+
+#[tokio::test]
+async fn a_page_of_problems_goes_on_where_the_last_ended_though_that_one_is_gone() {
+    let (_root, home, folder) = dirs();
+    let names = ["a", "b", "c", "d", "e"];
+    if !unreadable(&folder, names.iter().map(|n| n.to_string())) {
+        return;
+    }
+    let agent = started_with_library(&home).await;
+    let mut client = agent.client().await;
+    client.add(&folder).await.unwrap_err();
+    let page = |after, limit| ProblemsPage { after, limit };
+    let at = |names: &[&str]| names.iter().map(|n| folder.join(n)).collect::<Vec<_>>();
+
+    let first = client.problems_page(page(None, Some(2))).await.unwrap();
+    assert_eq!(paths(&first.problems), at(&["a", "b"]));
+    chmod(&folder.join("b"), 0o644);
+    agent.wait_until(|s| s.problems_total == 4).await;
+    let next = client.problems_page(page(first.next, Some(2)));
+    let next = next.await.unwrap();
+    assert_eq!(paths(&next.problems), at(&["c", "d"]));
+    let last = client.problems_page(page(next.next, Some(2)));
+    let last = last.await.unwrap();
+    assert_eq!(paths(&last.problems), at(&["e"]));
+    assert_eq!(last.next, None);
+
+    for (asked, reason) in [
+        (page(Some("no".into()), None), Reason::BadCursor),
+        (page(Some("00".into()), None), Reason::BadCursor),
+        (page(None, Some(0)), Reason::BadParams),
+    ] {
+        match client.problems_page(asked).await.unwrap_err() {
+            ClientError::Rpc(e) => assert_eq!(e.reason(), reason, "{e:?}"),
+            e => panic!("{e}"),
+        }
+    }
+}
+
+/// A path can be 4 KiB, each byte of it 6 in JSON, and a problem holds it
+/// three times: fewer are listed then.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn status_answers_with_problems_at_the_longest_paths() {
+    const FILES: usize = 60;
+    let (_root, home, folder) = dirs();
+    let mut deep = folder.clone();
+    while deep.as_os_str().len() < 3700 {
+        deep.push("\u{1}".repeat(250));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    if !unreadable(&deep, (0..FILES).map(|n| format!("{n:02}"))) {
+        return;
+    }
+    let agent = started_with_library(&home).await;
+    agent.client().await.add(&folder).await.unwrap_err();
+
+    let status = agent.status().await;
+    assert_eq!(status.problems_total, FILES as u64);
+    assert!((1..PROBLEMS_LISTED).contains(&status.why_incomplete.len()));
+    let all = agent.client().await.problems().await.unwrap();
+    assert_eq!(all.len(), FILES);
 }
 
 #[tokio::test]
