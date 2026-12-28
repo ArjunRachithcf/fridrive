@@ -11,6 +11,9 @@ pub enum Take {
     Whole,
     /// A page of at most this many entries.
     Page(usize),
+    /// The first of it, at most this many entries and half a page's bytes,
+    /// for a reply that holds more than this list.
+    First(usize),
 }
 
 impl Take {
@@ -43,7 +46,7 @@ impl Take {
     pub fn reading(self) -> usize {
         match self {
             Take::Whole => usize::MAX,
-            Take::Page(most) => most + 1,
+            Take::Page(most) | Take::First(most) => most + 1,
         }
     }
 }
@@ -51,7 +54,7 @@ impl Take {
 /// Takes from `items`, those up to the cursor already passed over, what
 /// `take` asks, making each entry with `make` only once it is taken (or
 /// weighed): a page ends at its limit, or before the entry that would take
-/// its entries past `PAGE_BYTES`; `cursor` names an entry's place in the
+/// its entries past `PAGE_BYTES` (`Take::First`: half); `cursor` names an entry's place in the
 /// list's order. The whole list is refused when it would not fit in one
 /// reply, as the client asking could not read it.
 pub fn take<L, T: Serialize, E>(
@@ -66,6 +69,7 @@ where
     let (most, bytes) = match take {
         Take::Whole => (usize::MAX, MAX_LINE - (64 << 10)),
         Take::Page(most) => (most, PAGE_BYTES),
+        Take::First(most) => (most, PAGE_BYTES / 2),
     };
     let mut page = Vec::new();
     let mut used = 0;

@@ -143,6 +143,36 @@ void main() {
     );
   });
 
+  // The Agent lists what only keeps changing last (`place` in its `main.rs`).
+  testWidgets('a missing folder is said however many files keep changing', (
+    tester,
+  ) async {
+    const changing = 'keeps_changing';
+    Future<void> show(List<Json> first) => tester.show(
+      library4({
+        'health': 'incomplete',
+        'why_incomplete': [
+          ...first,
+          for (var n = first.length; n < 50; n++)
+            {'kind': changing, 'path': '/a/$n', 'what': 'x'},
+        ],
+        'problems_total': 51,
+      }),
+      reduceMotion: true,
+      size: const Size(1280, 9000),
+    );
+    await show([
+      {'kind': 'folder_missing', 'path': '/z', 'what': 'x'},
+    ]);
+    expect(find.text('Nothing to do now'), findsNothing);
+    expect(find.text('The folder /z is missing'), findsOne);
+    expect(find.text('All files kept so far have their copies'), findsOne);
+    expect(find.textContaining('Some changes are not kept now.'), findsOne);
+    await show([]);
+    expect(find.text('Nothing to do now'), findsOne);
+    expect(find.text('All your files have their copies'), findsOne);
+  });
+
   testWidgets('each thing to do leads to where it is done', (tester) async {
     final agent = await tester.show(
       library4({'questions': 2}),

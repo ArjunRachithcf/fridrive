@@ -250,7 +250,8 @@ List<Notice> notices(Live live, DateTime now) {
       for (final problem in status.problems)
         if (problem.kind == kind) _problem(problem, names),
   ];
-  // `status` lists only the first of them.
+  // `status` lists only the first of them, those that only keep changing after
+  // all others: with only such listed, the rest are too.
   final more = status.problemsTotal - status.problems.length;
   if (more > 0) {
     problems.add(

@@ -6,8 +6,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use fridrive_protocol::{
-    Client, ClientError, Event, Health, ListFiles, PROBLEMS_LISTED, Problem, ProblemsPage, Reason,
-    RpcError, SkippedKind, SkippedPage, Status, socket_path,
+    Client, ClientError, Event, Health, ListFiles, MAX_LINE, PROBLEMS_LISTED, Problem, ProblemKind,
+    ProblemsPage, Reason, RpcError, SkippedKind, SkippedPage, Status, socket_path,
 };
 
 struct RunningAgent {
@@ -1753,8 +1753,8 @@ async fn what_cannot_be_read_is_reported_and_recorded_once_it_can() {
     agent.wait_until(|s| s.health == Health::Ok).await;
 }
 
-/// Makes files `names` in `folder` that this user cannot read; whether that
-/// holds, as root reads everything.
+/// Makes files `names` in `folder` that this user cannot read; false for root
+/// alone, which reads everything.
 fn unreadable(folder: &Path, names: impl Iterator<Item = String>) -> bool {
     let mut last = None;
     for name in names {
@@ -1763,7 +1763,11 @@ fn unreadable(folder: &Path, names: impl Iterator<Item = String>) -> bool {
         chmod(&file, 0o000);
         last = Some(file);
     }
-    std::fs::read(last.unwrap()).is_err()
+    let kept_out = std::fs::read(last.unwrap()).is_err();
+    // SAFETY: it only says who runs this.
+    let root = unsafe { libc::geteuid() } == 0;
+    assert!(kept_out || root, "the files made can be read");
+    kept_out
 }
 
 fn paths(problems: &[Problem]) -> Vec<PathBuf> {
@@ -1856,6 +1860,39 @@ async fn a_page_of_problems_goes_on_where_the_last_ended_though_that_one_is_gone
     }
 }
 
+/// What the folders cannot do, of which there can be thousands, comes after
+/// the rest.
+#[tokio::test]
+async fn a_takeover_that_cannot_be_read_is_listed_before_the_folders_problems() {
+    let (_root, home, folder) = dirs();
+    if !unreadable(&folder, ["a".to_owned()].into_iter()) {
+        return;
+    }
+    drop(started_with_library(&home).await);
+    std::fs::write(home.join("takeover"), "{ not JSON").unwrap();
+    let agent = start(&home).await;
+    let mut client = agent.client().await;
+    client.add(&folder).await.unwrap_err();
+
+    let status = agent.status().await;
+    let kinds: Vec<_> = status.why_incomplete.iter().map(|p| p.kind).collect();
+    let expected = [ProblemKind::TakeoverUnreadable, ProblemKind::CannotRecord];
+    assert_eq!(kinds, expected);
+    let first = ProblemsPage {
+        after: None,
+        limit: Some(1),
+    };
+    let first = client.problems_page(first).await.unwrap();
+    assert_eq!(first.problems, status.why_incomplete[..1]);
+    let next = ProblemsPage {
+        after: first.next,
+        limit: Some(1),
+    };
+    let next = client.problems_page(next).await.unwrap();
+    assert_eq!(next.problems, status.why_incomplete[1..]);
+    assert_eq!(next.next, None);
+}
+
 /// A path can be 4 KiB, each byte of it 6 in JSON, and a problem holds it
 /// three times: fewer are listed then.
 #[cfg(target_os = "linux")]
@@ -1877,6 +1914,8 @@ async fn status_answers_with_problems_at_the_longest_paths() {
     let status = agent.status().await;
     assert_eq!(status.problems_total, FILES as u64);
     assert!((1..PROBLEMS_LISTED).contains(&status.why_incomplete.len()));
+    let bytes = serde_json::to_vec(&status).unwrap().len();
+    assert!(bytes < MAX_LINE / 2, "{bytes} bytes leave too little room");
     let all = agent.client().await.problems().await.unwrap();
     assert_eq!(all.len(), FILES);
 }

@@ -2398,7 +2398,9 @@ pub struct Status {
     pub problems: Vec<String>,
     /// `problems` as data, in the same order: at most `PROBLEMS_LISTED`, and
     /// fewer where their paths are very long. What another Device says of
-    /// this one comes before what is wrong in the watched folders, by path.
+    /// this one comes first, then what is wrong in the watched folders, by
+    /// path, and last the files that only keep changing, by path: where all
+    /// of these are such, so are those left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub why_incomplete: Vec<Problem>,
     /// How many problems there are in all; `problems`, the call, lists them.

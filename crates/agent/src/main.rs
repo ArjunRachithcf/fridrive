@@ -341,9 +341,8 @@ impl Agent {
             Health::Incomplete
         };
         let problems_total = problems.len() as u64;
-        // As a page of `problems`, so very long paths do not make it too long.
         let first = pages::take(
-            pages::Take::Page(PROBLEMS_LISTED),
+            pages::Take::First(PROBLEMS_LISTED),
             problems,
             Ok::<_, RpcError>,
             problem_cursor,
@@ -2799,8 +2798,10 @@ fn retiring_alerts(
 
 /// Where `problem` stands in the list of what is wrong, whatever else is in
 /// it: its group, the Device or path it is about, and its kind. Of the
-/// folders' problems there can be thousands and a client may show only the
-/// first few, so the others, which are few, come before them.
+/// folders' problems there can be thousands and `status` lists only the first
+/// few, so the others, which are few, come before them, and the files that
+/// only keep changing, which settle by themselves, after all else: what is not
+/// listed is then never worse than all that is.
 fn place(problem: &Problem) -> (u8, &Path, u8) {
     let (group, kind) = match problem.kind {
         ProblemKind::TakeoverUnreadable => (0, 0),
@@ -2811,8 +2812,8 @@ fn place(problem: &Problem) -> (u8, &Path, u8) {
         ProblemKind::CannotWatch => (3, 1),
         ProblemKind::CannotList => (3, 2),
         ProblemKind::CannotRecord => (3, 3),
-        ProblemKind::KeepsChanging => (3, 4),
         ProblemKind::Other => (4, 0),
+        ProblemKind::KeepsChanging => (5, 0),
     };
     let about = match (&problem.device, &problem.path) {
         (Some(device), _) => Path::new(device),
@@ -4969,6 +4970,37 @@ fn rpc_error(code: i64, reason: Reason, message: impl Into<String>) -> RpcError 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file keeps changing only after a minute, and other Devices' words
+    /// take a recovery, so the whole order is shown here.
+    #[test]
+    fn what_only_keeps_changing_comes_after_every_other_problem() {
+        let problem = |kind, device: Option<&str>, path: Option<&str>| Problem {
+            kind,
+            path: path.map(PathBuf::from),
+            device: device.map(str::to_owned),
+            what: String::new(),
+        };
+        let expected = [
+            problem(ProblemKind::TakeoverUnreadable, None, Some("/z/takeover")),
+            problem(ProblemKind::RemovedBy, Some("aa"), None),
+            problem(ProblemKind::NotApprovedBy, Some("aa"), None),
+            problem(ProblemKind::RemovedBy, Some("bb"), None),
+            problem(ProblemKind::WatcherStopped, None, None),
+            problem(ProblemKind::CannotWatch, None, None),
+            problem(ProblemKind::CannotRecord, None, Some("/b/file")),
+            problem(ProblemKind::CannotWatch, None, Some("/c")),
+            problem(ProblemKind::CannotList, None, Some("/c")),
+            problem(ProblemKind::FolderMissing, None, Some("/z")),
+            problem(ProblemKind::Other, None, Some("/a")),
+            problem(ProblemKind::KeepsChanging, None, Some("/a/1")),
+            problem(ProblemKind::KeepsChanging, None, Some("/a/2")),
+        ];
+        let mut problems = expected.to_vec();
+        problems.reverse();
+        problems.sort_by(|a, b| place(a).cmp(&place(b)));
+        assert_eq!(problems, expected);
+    }
 
     /// Only a fault makes a reply that long, so no call can show it.
     #[test]
